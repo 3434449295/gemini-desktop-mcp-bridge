@@ -1,0 +1,35 @@
+# Gemini Desktop MCP Bridge
+
+[简体中文](README.md) · [MIT](LICENSE)
+
+Use local MCP tools from a signed-in Gemini desktop window on Windows. This unofficial **MCP client** uses Windows UI Automation, not a native Gemini plug-in or an API server. It does not require DSH, a browser extension or a Gemini API key.
+
+## Try it
+
+Use an unlocked Windows desktop with Windows PowerShell 5.1, Python 3.12 and Gemini installed under `%LOCALAPPDATA%\Google\Gemini`. Sign in, handle any first-run dialogs and leave the editor empty. Use only one bridge process at a time.
+
+```powershell
+git clone https://github.com/3434449295/gemini-desktop-mcp-bridge.git
+cd gemini-desktop-mcp-bridge
+py -3.12 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+.\.venv\Scripts\python.exe bridge.py "Use the multiply tool to calculate 17 times 23."
+```
+
+The bundled [demo server](demo_server.py) only multiplies integers. Review the proposed arguments and type `yes` to execute. Review the result (391) and type `yes` again to share it with Gemini. Any other input cancels. A direct answer with no confirmation means **no tool ran**.
+
+For a custom server, replace the executable and arguments below. Specify one `--allow` per trusted tool. Put `--server` last. Optional `--model` and `--effort` select an available desktop menu item and thinking level.
+
+```powershell
+.\.venv\Scripts\python.exe bridge.py "Use multiply for 6 times 7." --allow multiply --server .\.venv\Scripts\python.exe demo_server.py
+```
+
+## Design and limits
+
+The bridge sends the question and allowed tool definitions to Gemini. It checks a per-turn marker, tool name and argument schema before requesting approval. It returns approved text results to the same conversation. Duplicate calls are blocked. The CLI allows up to eight calls and limits each serialized result to 12,000 characters.
+
+- Starting a server runs local code **before approval**. This is not a sandbox. Denying result sharing cannot undo a tool's effects.
+- Keep secrets out of prompts, command history and schemas. Shared content may be retained in Gemini history. The worker records local diagnostic metadata and may check Gemini's local turn-completion log. Redact reports before sharing.
+- UI labels target English and Chinese. App updates can break detection. A minimized window may briefly restore and widen to recover the model picker. Check for drafts or dialogs before retrying. There is no browser fallback. Respect applicable terms and account limits.
+
+Run `.\.venv\Scripts\python.exe -m unittest -v` for real local stdio with scripted Gemini replies. The [PowerShell tests](README.md#离线测试) simulate desktop states. No model calls are needed.

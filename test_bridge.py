@@ -1,0 +1,64 @@
+"""Offline: real stdio MCP subprocess, scripted Gemini turns."""
+import sys
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock
+
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
+
+from bridge import chat
+from dsh_gemini_protocol import ToolProtocol
+
+CALL = ' {"name":"multiply","arguments":{"a":17,"b":23}}'
+
+
+class BridgeTests(unittest.IsolatedAsyncioTestCase):
+    async def test_stdio_round_trip(self):
+        params = StdioServerParameters(command=sys.executable,
+                                       args=[str(Path(__file__).with_name("demo_server.py"))])
+        approvals = []
+        markers = []
+
+        async def ask(prompt, marker, url, model, effort):
+            self.assertIn(marker, prompt)
+            self.assertNotIn(marker, markers)
+            markers.append(marker)
+            if not url:
+                self.assertIn("multiply", prompt)
+                return marker + CALL, "fake-thread"
+            self.assertEqual(url, "fake-thread")
+            self.assertIn("391", prompt)
+            return "done", url
+
+        async with stdio_client(params) as streams, ClientSession(*streams) as session:
+            await session.initialize()
+            answer = await chat(session, "test", ["multiply"], ask=ask,
+                                confirm=lambda label, data: approvals.append(data) is None)
+        self.assertEqual(answer, "done")
+        self.assertEqual(len(approvals), 2)
+        self.assertEqual(approvals[0]["arguments"], {"a": 17, "b": 23})
+        self.assertEqual(approvals[1]["text"], ["391"])
+
+    async def test_deny(self):
+        from types import SimpleNamespace
+        session = AsyncMock()
+        tool = SimpleNamespace(name="multiply", description="", inputSchema={})
+        session.list_tools.return_value = SimpleNamespace(tools=[tool], nextCursor=None)
+
+        async def ask(prompt, marker, *args):
+            return marker + CALL, "fake-thread"
+
+        with self.assertRaisesRegex(RuntimeError, "Cancelled"):
+            await chat(session, "test", ["multiply"], ask=ask, confirm=lambda *_: False)
+        session.call_tool.assert_not_awaited()
+
+    def test_reject_wrong_tool_schema_or_marker(self):
+        protocol = ToolProtocol({"tools": [{"type": "function", "function": {
+            "name": "multiply", "parameters": {"type": "object", "required": ["a", "b"]}
+        }}]})
+        for reply in ("DSH_CALL_" + "0"*24 + CALL, protocol.marker + CALL[:-2],
+                      protocol.marker + CALL.replace("multiply", "unknown"),
+                      protocol.marker + CALL.replace('"b"', '"c"')):
+            with self.subTest(reply=reply), self.assertRaises(ValueError):
+                protocol.result(reply)
