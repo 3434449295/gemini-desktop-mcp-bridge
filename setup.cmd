@@ -7,6 +7,10 @@ if exist ".venv\Scripts\python.exe" goto check
 py -3.12 -m venv .venv || goto fail
 :check
 ".venv\Scripts\python.exe" -c "import sys; sys.exit(sys.version_info[:2] != (3, 12) or sys.prefix == sys.base_prefix)" || goto fail
+".venv\Scripts\python.exe" -m pip --version >nul 2>&1
+if errorlevel 1 (
+    ".venv\Scripts\python.exe" -m ensurepip || goto fail
+)
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt || goto fail
 ".venv\Scripts\python.exe" -m unittest -v test_bridge || goto fail
 echo.
