@@ -63,7 +63,9 @@ async def chat(session, question, allowed, model="", effort="", ask=desktop, con
     message = question
     for step in range(MAX_CALLS + 1):
         protocol = ToolProtocol({"tools": tools})
-        reply, url = await ask(protocol.instructions() + message, protocol.marker,
+        # The thread keeps the definitions; later turns only need the new marker.
+        rules = protocol.delta_instructions() if step else protocol.instructions()
+        reply, url = await ask(rules + message, protocol.marker,
                                url, model, effort)
         proposal = protocol.result(reply)
         if proposal is None:

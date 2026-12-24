@@ -29,6 +29,9 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                 return marker + CALL, "fake-thread"
             self.assertEqual(url, "fake-thread")
             self.assertIn("391", prompt)
+            # Definitions are already in this thread and must not be sent again.
+            self.assertNotIn("Function definitions", prompt)
+            self.assertNotIn('"parameters":', prompt)
             return "done", url
 
         async with stdio_client(params) as streams, ClientSession(*streams) as session:

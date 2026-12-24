@@ -200,6 +200,9 @@ async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_
                         if text and text != latest:
                             latest = text
                             yield {"type": "generating"}
+                    elif kind == "blocks":
+                        if submitted:
+                            yield {"type": "blocks", "text": text}
                     elif kind == "chunk" and submitted:
                         latest = text
                         yield {"type": "chunk", "text": text}
@@ -212,6 +215,14 @@ async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_
                         print("DSH desktop: confirmed Gemini error reply", flush=True)
                         yield {"type": "error", "upstream_failure": True,
                                "error": UPSTREAM_ERROR}
+                        return
+                    elif kind == "error" and submitted and text == "empty-turn":
+                        print("DSH desktop: Gemini ended the turn without an answer", flush=True)
+                        yield {"type": "error", "error": "Gemini 已结束这一轮，但没有给出任何回答，也没有保存对话；未自动重发。可稍后重试。"}
+                        return
+                    elif kind == "error" and submitted and text == "blank-turn":
+                        print("DSH desktop: Gemini finished but the window shows no answer", flush=True)
+                        yield {"type": "error", "error": "Gemini 已结束这一轮，但窗口里没有显示回答；未自动重发。可在 Gemini 里重新打开该对话查看，或稍后重试。"}
                         return
                     elif kind == "error" and submitted and text == "stalled-tool":
                         yield {"type": "error", "stalled_tool": True,

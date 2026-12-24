@@ -30,10 +30,10 @@ For a custom server, replace the executable and arguments below. Specify one `--
 
 ## Design and limits
 
-The bridge sends the question and allowed tool definitions to Gemini. It checks a per-turn marker, tool name and argument schema before requesting approval. It returns approved text results to the same conversation. Duplicate calls are blocked. The CLI allows up to eight calls and limits each serialized result to 12,000 characters.
+The bridge sends the question and allowed tool definitions to Gemini once, when the conversation starts. Later steps send only a new marker and the approved result. It checks a per-turn marker, tool name and argument schema before requesting approval. It returns approved text results to the same conversation. Duplicate calls are blocked. The CLI allows up to eight calls and limits each serialized result to 12,000 characters.
 
 - Starting a server runs local code **before approval**. This is not a sandbox. Denying result sharing cannot undo a tool's effects.
 - Keep secrets out of prompts, command history and schemas. Shared content may be retained in Gemini history. The worker records local diagnostic metadata and may check Gemini's local turn-completion log. Redact reports before sharing.
-- UI labels target English and Chinese. App updates can break detection. A minimized window may briefly restore and widen to recover the model picker. Check for drafts or dialogs before retrying. There is no browser fallback. Respect applicable terms and account limits.
+- UI labels target English and Chinese. App updates can break detection. A minimized window may briefly restore and widen to recover the model picker. If the app log says an answer is complete but a covered window has not repainted, the window is briefly raised and put back without taking keyboard focus. A page reload before sending is waited out until an empty chat is confirmed. Check for drafts or dialogs before retrying. There is no browser fallback. Respect applicable terms and account limits.
 
 Run `.\.venv\Scripts\python.exe -m unittest -v` for real local stdio with scripted Gemini replies. The [PowerShell tests](README.md#离线测试) simulate desktop states. No model calls are needed.

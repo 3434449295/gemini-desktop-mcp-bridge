@@ -330,21 +330,22 @@ class ToolProtocol:
         self.catalog = ""
         self.batch = False
 
-    def configure(self, selected, parallel):
+    def configure(self, selected, parallel, hidden=()):
+        """Hidden tools stay callable; they are just not advertised by name."""
         if self.choice not in (None, "auto"):
             return
         if selected is not None and "tool_search" not in self.tools:
             self.visible = {n: self.compact_tools[n] for n in selected}
-            lazy = sorted(self.tools.keys() - self.visible.keys())
+            lazy = sorted(self.tools.keys() - self.visible.keys() - set(hidden))
             if lazy:
                 self.catalog = (
-                    '按需工具（仅名称）：' + dump(lazy) +
+                    '按需工具（仅名称）：' + ",".join(lazy) +
                     '。参数不明时先用相同标记请求 {"name":"tool_search","arguments":{"names":["准确工具名"]}}'
                     '，每次1-6个，只查定义不执行。\n')
         self.batch = parallel and bool(BATCH_READS.intersection(self.tools)) and "read_batch" not in self.tools
 
     def batch_hint(self):
-        if not self.batch:
+        if not self.batch or not BATCH_READS.intersection(self.visible):
             return ""
         return ('合并2-4项独立只读请求：标记后写 {"name":"read_batch","arguments":{"calls":[]}}，'
                 'calls 数组中每项为含 name、arguments 的对象，仅限'

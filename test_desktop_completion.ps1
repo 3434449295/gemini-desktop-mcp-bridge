@@ -50,7 +50,7 @@ if((& $gate) -or $reads -ne 1){throw 'repeated early readback'}
 'OK readback guards'
 
 # A hidden renderer may keep animate after the native app reports completion.
-foreach($fn in 'beginTurnLog','nativeTurnComplete','ownedToolReply','incompleteToolReply'){
+foreach($fn in 'beginTurnLog','readTurnEvents','turnEventAt','startedByThisSend','nativeTurnComplete','ownedToolReply','incompleteToolReply'){
     $def=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $fn},$true)
     if(!$def){throw "missing $fn"}
     . ([scriptblock]::Create($def.Extent.Text))

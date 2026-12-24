@@ -95,8 +95,11 @@ function sameQuestion($label,$prompt) {
     $text=$tp.RangeFromChild($parent).GetText(-1)
     $header=$label.Current.Name
     if(!$header -or !$text.StartsWith($header,[StringComparison]::Ordinal)){return $false}
-    $body=($text.Substring($header.Length) -replace '\s+',' ').Trim()
-    return [string]::Equals($body,($prompt -replace '\s+',' ').Trim(),[StringComparison]::Ordinal)
+    # TextPattern can drop the space after an auto-linked URL at a soft wrap.
+    $expected=$prompt -replace '\s',''
+    if(!$expected){return $false}
+    $body=$text.Substring($header.Length) -replace '\s',''
+    return [string]::Equals($body,$expected,[StringComparison]::Ordinal)
 }
 function safeReadback($url,$count) {
     if(!$flat -or !$edit -or !$picker -or $edit.Current.ClassName -notmatch '\bql-blank\b'){return $false}
@@ -113,29 +116,62 @@ function beginTurnLog($path) {
         return @{path=$path;offset=$f.Length;created=$f.CreationTimeUtc;since=[DateTime]::UtcNow;minAge=5}
     }catch{return $null}
 }
-function nativeTurnComplete($cursor) {
-    if(!$cursor){return $false}
+function readTurnEvents($cursor,$rx='\[turn_lifecycle\]') {
+    # Lifecycle lines fully written after this send. Unreadable data is unknown, never evidence.
+    if(!$cursor){return $null}
     try {
         $f=Get-Item -LiteralPath $cursor.path -ErrorAction Stop
-        if($f.CreationTimeUtc -ne $cursor.created){return $false}
+        if($f.CreationTimeUtc -ne $cursor.created){return $null}
         $stream=[IO.File]::Open($cursor.path,'Open','Read','ReadWrite,Delete')
         try {
             $size=$stream.Length-$cursor.offset
-            if($size -le 0 -or $size -gt 131072){return $false}
+            if($size -le 0 -or $size -gt 131072){return $null}
             $stream.Position=$cursor.offset
             $data=[byte[]]::new($size)
-            if($stream.Read($data,0,$size) -ne $size -or $stream.Position -ne $stream.Length -or $data[-1] -ne 10){return $false}
+            if($stream.Read($data,0,$size) -ne $size -or $stream.Position -ne $stream.Length -or $data[-1] -ne 10){return $null}
         }finally{$stream.Dispose()}
-        $events=@([Text.Encoding]::UTF8.GetString($data) -split '\r?\n' | Where-Object {$_ -cmatch '\[turn_lifecycle\]'})
-        if($events.Count -ne 2){return $false}
-        $times=foreach($i in 0,1){
-            if($events[$i] -cnotmatch '^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\] \[INFO\] \[turn_lifecycle\] Received a web turn-lifecycle emit; phase and clientTools: (start|complete) false$'){return $false}
-            if($Matches[2] -cne @('start','complete')[$i]){return $false}
-            [DateTimeOffset]::Parse($Matches[1],[Globalization.CultureInfo]::InvariantCulture).UtcDateTime
-        }
-        return ($times[0] -ge $cursor.since.AddMilliseconds(-1) -and $times[0] -le $cursor.since.AddSeconds(10) -and
-                $times[1] -ge $times[0] -and $times[1] -le [DateTime]::UtcNow.AddSeconds(-$cursor.minAge))
-    }catch{return $false}
+        return ,@([Text.Encoding]::UTF8.GetString($data) -split '\r?\n' | Where-Object {$_ -cmatch $rx})
+    }catch{return $null}
+}
+function turnEventAt([string]$line,[string]$stage) {
+    try {
+        if($line -cnotmatch '^\[(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z)\] \[INFO\] \[turn_lifecycle\] Received a web turn-lifecycle emit; phase and clientTools: (start|complete) false$'){return $null}
+        if($Matches[2] -cne $stage){return $null}
+        return [DateTimeOffset]::Parse($Matches[1],[Globalization.CultureInfo]::InvariantCulture).UtcDateTime
+    }catch{return $null}
+}
+function startedByThisSend($cursor,$at) {
+    return ($at -and $at -ge $cursor.since.AddMilliseconds(-1) -and $at -le $cursor.since.AddSeconds(10))
+}
+function nativeTurnComplete($cursor) {
+    $events=readTurnEvents $cursor
+    if($null -eq $events -or $events.Count -ne 2){return $false}
+    $begin=turnEventAt $events[0] 'start'
+    $finish=turnEventAt $events[1] 'complete'
+    return [bool]($finish -and (startedByThisSend $cursor $begin) -and
+        $finish -ge $begin -and $finish -le [DateTime]::UtcNow.AddSeconds(-$cursor.minAge))
+}
+function nativeTurnRunning($cursor) {
+    # Exactly one start and nothing after it. The cap covers a complete event that never arrives.
+    $events=readTurnEvents $cursor
+    if($null -eq $events -or $events.Count -ne 1){return $false}
+    return [bool]((startedByThisSend $cursor (turnEventAt $events[0] 'start')) -and
+        [DateTime]::UtcNow -lt $cursor.since.AddMinutes(20))
+}
+function staleStop($path) {
+    # Stop can outlive its turn. Only Gemini's own newest event, a complete at least a
+    # minute old and paired with its start, proves that nothing is running.
+    if($r.action -or !$picker -or !$edit -or $edit.Current.ClassName -notmatch '\bql-blank\b' -or
+       !(byName '^(停止回覆|停止生成|停止回答|Stop response|Stop generating)$') -or
+       (byName '^(傳送訊息|发送消息|Send message|移除檔案|移除文件|Remove file)$')){return $false}
+    $cursor=beginTurnLog $path
+    if(!$cursor){return $false}
+    $cursor.offset=[Math]::Max(0,$cursor.offset-120000)
+    $events=readTurnEvents $cursor
+    if($null -eq $events -or $events.Count -lt 2){return $false}
+    $begin=turnEventAt $events[-2] 'start'
+    $finish=turnEventAt $events[-1] 'complete'
+    return [bool]($begin -and $finish -and $finish -ge $begin -and $finish -le [DateTime]::UtcNow.AddSeconds(-60))
 }
 function canPaintEmpty {
     return ($flat -and $reloaded -and !$strictReadback -and !$paintAttempted -and
@@ -177,6 +213,28 @@ public static class GeminiEmptyPaint {
     [DllImport("user32.dll")] static extern bool GetWindowPlacement(IntPtr h,ref Placement placement);
     [DllImport("user32.dll")] static extern bool SetWindowPlacement(IntPtr h,ref Placement placement);
     [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr h,IntPtr after,int x,int y,int cx,int cy,uint flags);
+    [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr h,int index);
+    // A covered window stops painting. Show it without focus, then put it back behind the active one.
+    public static bool Reveal(IntPtr h,uint pid,Func<bool> painted) {
+        var active=GetForegroundWindow();
+        if(!Owned(h,pid) || IsIconic(h) || active==h) return false;
+        const uint flags=0x13; // NOSIZE | NOMOVE | NOACTIVATE
+        try {
+            SetWindowPos(h,new IntPtr(-1),0,0,0,0,flags);
+            for(int i=0;i<24 && Owned(h,pid) && !IsIconic(h);i++) {
+                System.Threading.Thread.Sleep(250);
+                if(i>=5 && painted()) break;
+            }
+        } finally {
+            if(Owned(h,pid)) {
+                SetWindowPos(h,new IntPtr(-2),0,0,0,0,flags);
+                active=GetForegroundWindow();
+                if(active!=h && active!=IntPtr.Zero && (GetWindowLong(active,-20)&8)==0)
+                    SetWindowPos(h,active,0,0,0,0,flags);
+            }
+        }
+        return true;
+    }
     public static void Refresh(IntPtr h,uint pid,Func<bool> painted) {
         Refresh(h,pid,painted,false);
     }
@@ -212,6 +270,79 @@ public static class GeminiEmptyPaint {
 }
 '@
     }
+}
+function revealWindow([scriptblock]$ready) {
+    if($flat -or $r.action){return}
+    initWindowPaint
+    if([GeminiEmptyPaint]::Reveal($p.MainWindowHandle,$p.Id,[Func[bool]]{try{[bool](& $ready)}catch{$false}})){traceDelivery revealed}
+}
+# Gemini finished but nothing was delivered: a covered window has probably not painted it.
+function revealFinished {
+    if($flat -or !$acknowledged -or $reveals -ge 3 -or [DateTime]::UtcNow -lt $nextReveal -or
+       !(nativeTurnComplete $turnLog)){return $false}
+    $script:reveals++
+    $script:nextReveal=[DateTime]::UtcNow.AddSeconds(15)
+    revealWindow {
+        refresh
+        return [bool]($answerCount -and (answerText (elements $answers[-1])) -and
+            !(byName '^(停止回覆|停止生成|停止回答|Stop response|Stop generating)$'))
+    }
+    return $true
+}
+function geminiDocument {
+    elements $win | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Document' -and (val $_).Current.Value -match '^https://gemini\.google\.com/(?:u/\d+/)?app(?:/[a-z0-9_-]*)?(?:\?.*)?$'} | Select-Object -First 1
+}
+# Leaving an old page can make Gemini replace the whole page a second later. Text sent to
+# the outgoing page is lost, so find the new page and an empty chat before writing anything.
+function followReload($log,$oldId) {
+    $seen=$false
+    foreach($try in 1..3){
+        if(@(readTurnEvents $log '\[window_manager\] Reloading Gemini shell').Where({$_}).Count){$seen=$true;break}
+        Start-Sleep -Milliseconds 200
+    }
+    if(!$seen){return $false}
+    traceDelivery shell_reload
+    $deadline=[DateTime]::UtcNow.AddSeconds(45)
+    $revealAt=[DateTime]::UtcNow.AddSeconds(4)
+    $clicked=$false
+    $steady=0
+    do{
+        Start-Sleep -Milliseconds 650
+        try {
+            $page=geminiDocument
+            # The outgoing page stays readable for a second or two. Past that it is the new one.
+            if(!$page -or (($page.GetRuntimeId() -join ':') -ceq $oldId -and
+               [DateTime]::UtcNow -lt $deadline.AddSeconds(-35))){$steady=0;continue}
+            $script:doc=$page
+            refresh
+            if($edit -and $edit.Current.ClassName -notmatch '\bql-blank\b'){throw 'draft'}
+            if(!(idleEditor)){
+                $steady=0
+                if([DateTime]::UtcNow -ge $revealAt){
+                    $revealAt=[DateTime]::UtcNow.AddSeconds(15)
+                    revealWindow {refresh;[bool](idleEditor)}
+                }
+                continue
+            }
+            if((urlNow) -match '/app/?(?:\?.*)?$' -and !$queryCount -and !$answerCount){
+                if((++$steady) -ge 3){
+                    $script:tp=$doc.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+                    return $true
+                }
+                continue
+            }
+            $steady=0
+            if(!$clicked){
+                $again=$nodes | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Hyperlink' -and $_.Current.Name -match '^(新對話|新对话|新聊天|New chat)$'} | Select-Object -First 1
+                if($again){press $again;$clicked=$true}
+            }
+        }catch{
+            if("$_" -eq 'draft'){throw}
+            # The page is being replaced. Nothing has been written yet.
+            $steady=0
+        }
+    }while([DateTime]::UtcNow -lt $deadline)
+    throw 'not fresh'
 }
 function paintCompletedTurn {
     initWindowPaint
@@ -301,8 +432,10 @@ function pollOriginal {
 function option($rx) {
     $nodes | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.RadioButton' -and $_.Current.Name -match $rx} | Select-Object -First 1
 }
-function answerText($items) {
-    $parts=foreach($m in ($items | Where-Object {$_.Current.ClassName -match '^markdown '})){
+function answerText($items,$capture) {
+    $roots=@($items | Where-Object {$_.Current.ClassName -match '^markdown '})
+    if($capture){$capture.roots=$roots}
+    $parts=foreach($m in $roots){
         $s=$tp.RangeFromChild($m).GetText(-1)
         foreach($b in (elements $m | Where-Object {$_.Current.ClassName -match '^code-block '})){
             $code=elements $b | Where-Object {$_.Current.ClassName -match '^code-container '} | Select-Object -First 1
@@ -317,16 +450,242 @@ function answerText($items) {
     }
     ($parts -join [char]10).Trim()
 }
+function mdChildren($node) {
+    try {
+        for($child=$walker.GetFirstChild($node);$child;$child=$walker.GetNextSibling($child)){
+            if($child.Current.ControlType.ProgrammaticName -ne 'ControlType.Button'){$child}
+        }
+    }catch{throw 'invalid markdown tree'}
+}
+function mdLeaves($node) {
+    $children=@(mdChildren $node)
+    if(!$children.Count -and $node.Current.ControlType.ProgrammaticName -eq 'ControlType.Text'){$node.Current.Name}
+    foreach($child in $children){mdLeaves $child}
+}
+function mdCode([string]$body,$lang,$inline) {
+    $body=$body.Replace("`r`n","`n").Replace([string][char]65532,'')
+    if($inline){
+        if($body -cmatch '^\$(?!\s)[^$\r\n]+(?<![\s\\])\$\z'){
+            if($inCell){return $body.Replace('|','\vert ')}
+            return $body
+        }
+    }elseif($lang -in '','text' -and $body -cmatch '\A%%(math|diagram:([a-z0-9_-]+))\n([\s\S]*\S[\s\S]*)\z'){
+        $body=$Matches[3]
+        if($Matches[1] -ceq 'math'){return '$$'+"`n"+$body.TrimEnd([char]10)+"`n"+'$$'}
+        $lang=$Matches[2]
+    }
+    $ticks=if($inline){'`'}else{'```'}
+    foreach($run in [regex]::Matches($body,'`+')){
+        if($run.Length -ge $ticks.Length){$ticks=$run.Value+'`'}
+    }
+    if($inline){
+        if($body -match '^`|`$|^ .* $'){$body=' '+$body+' '}
+        return $ticks+$body+$ticks
+    }
+    if(!$body.EndsWith("`n")){$body+="`n"}
+    return $ticks+$lang+"`n"+$body+$ticks
+}
+function mdTable($rows) {
+    $inCell=$true
+    $grid=@{}
+    foreach($row in $rows){
+        if($row.Current.ControlType.ProgrammaticName -ne 'ControlType.DataItem'){throw 'unsupported row'}
+        foreach($cell in (mdChildren $row)){
+            $pos=($cell.GetCurrentPattern([Windows.Automation.GridItemPattern]::Pattern)).Current
+            $key="$($pos.Row):$($pos.Column)"
+            if($grid.ContainsKey($key)){throw 'duplicate cell'}
+            $grid[$key]=(mdNode $cell).Replace('|','\|').Replace("`n",'<br>')
+        }
+    }
+    if(!$rows.Count -or !$grid.Count -or $grid.Count % $rows.Count){throw 'unsupported table'}
+    $width=$grid.Count/$rows.Count
+    $lines=for($i=0;$i -lt $rows.Count;$i++){
+        $cells=for($j=0;$j -lt $width;$j++){
+            if(!$grid.ContainsKey("${i}:$j")){throw 'missing cell'}
+            $grid["${i}:$j"]
+        }
+        '| '+($cells -join ' | ')+' |'
+        if(!$i){'|'+(' --- |'*$width)}
+    }
+    return $lines -join "`n"
+}
+function mdList($entries) {
+    $i=0
+    $lines=foreach($entry in $entries){
+        if($entry.Current.ControlType.ProgrammaticName -ne 'ControlType.ListItem'){throw 'unsupported list'}
+        $kids=@(mdChildren $entry)
+        $i++
+        $marker='- '
+        if($kids.Count -gt 1 -and $kids[0].Current.ControlType.ProgrammaticName -eq 'ControlType.Text' -and
+           !$kids[0].Current.Name -and $kids[0].Current.LocalizedControlType -notmatch '^(代码|程式碼|代碼|code)$'){
+            $marker="$i. "
+            $kids=$kids[1..($kids.Count-1)]
+        }
+        $marker+(mdRun $kids "`n").Replace("`n","`n"+(' '*$marker.Length))
+    }
+    return $lines -join "`n"
+}
+function mdNode($node) {
+    $cur=$node.Current
+    $type=$cur.ControlType.ProgrammaticName
+    $local=$cur.LocalizedControlType
+    if($cur.ClassName -match '\bcode-block\b' -or $cur.ClassName -match 'code-container'){
+        $code=$node
+        if($cur.ClassName -notmatch 'code-container'){
+            $code=elements $node | Where-Object {$_.Current.ClassName -match 'code-container'} | Select-Object -First 1
+        }
+        $body=(mdLeaves $code) -join ''
+        if(!$body){throw 'missing code'}
+        $lang=if(($code.Current.ClassName+' '+$cur.ClassName) -match '\blanguage-([\w#+-]+)'){$Matches[1]}else{''}
+        return mdCode $body $lang $false
+    }
+    $children=@(mdChildren $node)
+    switch($type){
+        ControlType.Separator {return '---'}
+        ControlType.Table {return mdTable $children}
+        ControlType.List {return mdList $children}
+        ControlType.Text {
+            if($local -match '^(代码|程式碼|代碼|code)$'){
+                return mdCode ((mdLeaves $node) -join '') '' $true
+            }
+            $text=[string]$cur.Name
+            if($children.Count){$text=(mdLeaves $node) -join ''}
+            $weight=$tp.RangeFromChild($node).GetAttributeValue([Windows.Automation.TextPattern]::FontWeightAttribute)
+            if($local -match '^(标题|標題|heading)$'){
+                if($weight -eq 380){return '## '+$text}
+                return '### '+$text
+            }
+            if($weight -eq 700 -and $text.Trim()){return ($text -replace '^(\s*)(.*?)(\s*)$','$1**$2**$3')}
+            return $text
+        }
+        ControlType.Hyperlink {
+            $text=(mdLeaves $node) -join ''
+            if(!$text){$text=$cur.Name}
+            $url=(val $node).Current.Value
+            if($url -match '^(https?://|mailto:)[^\s<>]+\z'){
+                return '['+($text -replace '([\[\]])','\$1')+']('+$url.Replace('(','%28').Replace(')','%29')+')'
+            }
+            return $text
+        }
+    }
+    if($type -notin 'ControlType.Group','ControlType.DataItem','ControlType.Document','ControlType.Pane' -and
+       $cur.ClassName -notmatch '^markdown '){throw 'unsupported node'}
+    if(!$children.Count){return [string]$cur.Name}
+    $text=mdRun $children "`n`n"
+    if($local -match '^(引用标记|引用標記|blockquote|quote)$'){return '> '+$text.Replace("`n","`n> ")}
+    return $text
+}
+function mdInline($c) {
+    return ($c.ControlType.ProgrammaticName -in 'ControlType.Text','ControlType.Hyperlink','ControlType.Custom','ControlType.Image' -and
+            $c.LocalizedControlType -notmatch '^(标题|標題|heading)$')
+}
+function mdRun($children,$separator) {
+    $parts=@()
+    $line=''
+    foreach($child in $children){
+        $c=$child.Current
+        $kind=$c.ControlType.ProgrammaticName
+        try {$piece=mdNode $child}
+        catch {
+            if($_.Exception.Message -eq 'invalid markdown tree' -or $_.Exception.GetBaseException() -is [Windows.Automation.ElementNotAvailableException]){throw}
+            $piece=''
+            try {$piece=$tp.RangeFromChild($child).GetText(-1).Replace([string][char]65532,'')}
+            catch [Windows.Automation.ElementNotAvailableException] {throw}
+            catch {}
+            if(!$piece.Trim()){$piece=([string]$c.Name).Replace([string][char]65532,'')}
+            if(!$piece.Trim()){
+                if($kind -in 'ControlType.Image','ControlType.Button','ControlType.Separator'){continue}
+                throw 'invalid markdown tree'
+            }
+        }
+        if(mdInline $c){$line+=$piece;continue}
+        if($line){$parts+=$line;$line=''}
+        if($piece){$parts+=$piece}
+    }
+    if($line){$parts+=$line}
+    return $parts -join $separator
+}
+function mdRawOnly([string]$raw) {
+    # Never reinterpret the protocol, even inside fences or incomplete JSON.
+    $raw=$raw.Trim()
+    return ($raw -cmatch 'DSH_CALL|^I seem to be encountering an error\.' -or 'DSH_CALL_'.StartsWith($raw) -or
+        ($raw -cmatch '^`{3,}[^\r\n]*\r?\n\s*(DSH[A-Z_]*|DS?)\s*`*\z' -and 'DSH_CALL_'.StartsWith($Matches[1])))
+}
+function mdClean([string]$text) {
+    return $text.Replace([string][char]65532,'').Trim()
+}
+function mdPublish($roots,$reply,$state,$previous) {
+    try {
+        if($flat -or $deferReply -or !$acknowledged -or !$lockedUrl -or (mdRawOnly $reply)){return}
+        if($roots.Count -ne 1 -or (urlNow) -cne $lockedUrl){return}
+        $walker=[Windows.Automation.TreeWalker]::RawViewWalker
+        $inCell=$false
+        # Resume at the last committed sibling. A stale cursor just stops previews.
+        $cursor=$state.cursor
+        $child=if($cursor){$walker.GetNextSibling($cursor)}else{$walker.GetFirstChild($roots[0])}
+        $pending=New-Object Collections.Generic.List[string]
+        $ready=New-Object Collections.Generic.List[string]
+        while($child){
+            if($child.Current.ControlType.ProgrammaticName -eq 'ControlType.Button'){
+                $child=$walker.GetNextSibling($child)
+                continue
+            }
+            if(mdInline $child.Current){break}
+            $next=$walker.GetNextSibling($child)
+            while($next -and $next.Current.ControlType.ProgrammaticName -eq 'ControlType.Button'){
+                $next=$walker.GetNextSibling($next)
+            }
+            if(!$next){break}
+            try {$piece=mdNode $child}catch{break}
+            if(!(mdClean $piece)){break}
+            $i=$ready.Count
+            if(!$pending.Count -and $i -lt $previous.Count -and
+               [string]::Equals($previous[$i],$piece,[StringComparison]::Ordinal)){
+                $ready.Add($piece)
+                $cursor=$child
+            }else{$pending.Add($piece)}
+            $child=$next
+        }
+        if($ready.Count -and (urlNow) -cne $lockedUrl){return}
+        $state.pending=$pending
+        if(!$ready.Count){return}
+        # Keep trailing whitespace internally: it becomes significant at the next join.
+        $joined=$ready -join "`n`n"
+        if($state.joined){$joined=$state.joined+"`n`n"+$joined}
+        emit blocks (mdClean $joined)
+        if(!$state.joined){traceDelivery firstPublish}
+        $state.joined=$joined
+        $state.cursor=$cursor
+    }catch{}
+}
+function markdownReply($items,[string]$raw) {
+    if(mdRawOnly $raw){return $raw}
+    try {
+        $walker=[Windows.Automation.TreeWalker]::RawViewWalker
+        $inCell=$false
+        $blocks=foreach($m in ($items | Where-Object {$_.Current.ClassName -match '^markdown '})){
+            $block=mdNode $m
+            if(!$block.Trim()){return $raw}
+            $block
+        }
+        $result=mdClean ($blocks -join "`n`n")
+        if($result){return $result}
+    }catch{}
+    return $raw
+}
 function reportPreview($panel,[string]$text) {
     # An actual preview may stay unchanged for minutes. Never renew from a
     # cached chunk, a generic progress label or a background connection ping.
     if(!$r.watchPreview -or !$acknowledged -or !$lockedUrl -or $queryCount -ne $before+1 -or
        [DateTime]::UtcNow -lt $nextPreviewCheck){return}
     $script:nextPreviewCheck=[DateTime]::UtcNow.AddSeconds(15)
+    $script:previewState='editor'
     if(!$edit -or !$picker -or $edit.Current.ClassName -notmatch '\bql-blank\b' -or
        $null -eq $blankValue -or ![string]::Equals((val $edit).Current.Value,$blankValue,[StringComparison]::Ordinal) -or
        (byName '^(傳送訊息|发送消息|Send message|移除檔案|移除文件|Remove file)$')){return}
+    $script:previewState='error-text'
     if($text -cmatch '^I seem to be encountering an error\.'){return}
+    $script:previewState='no-activity'
     $busy=byName '^(停止回覆|停止生成|停止回答|Stop response|Stop generating)$'
     $preview=$answerCount -eq $before+1 -and ($text -or ($panel | Where-Object {
         $_.Current.ClassName -match '^markdown .*\banimate\b' -or
@@ -334,12 +693,36 @@ function reportPreview($panel,[string]$text) {
          $_.Current.Name -match '^(正在搜尋網路|正在搜索网络|正在搜索网页|正在搜尋網頁|Searching the web|思考中|正在思考|Thinking)[.…]*$')
     }))
     if(($busy -or $preview) -and (sameQuestion $q $r.prompt) -and (urlNow) -ceq $lockedUrl){
+        # Stop can stay on screen after Gemini itself finished. Allow a minute to draw the reply.
+        if(!(nativeTurnComplete $turnLog)){$script:finishedAt=$null}
+        elseif(!$finishedAt){$script:finishedAt=[DateTime]::UtcNow}
+        elseif([DateTime]::UtcNow -ge $finishedAt.AddSeconds(60)){$script:previewState='finished';return}
         # Metadata only. Do not reset the local stall/repaint timers or mark success.
+        $script:previewState='ok'
         emit preview
         if([DateTime]::UtcNow -ge $nextPreviewTrace){
             traceDelivery preview
             $script:nextPreviewTrace=[DateTime]::UtcNow.AddSeconds(60)
         }
+    }
+}
+function reportNativeTurn {
+    # The window can hide a long search or thought. Gemini's own unfinished turn is
+    # independent proof of work. Metadata only: it never marks success or reads text.
+    if(!$r.watchPreview -or !$acknowledged -or [DateTime]::UtcNow -lt $nextNativeCheck){return}
+    $script:nextNativeCheck=[DateTime]::UtcNow.AddSeconds(15)
+    if(!(nativeTurnRunning $turnLog)){
+        # Gemini finished but we have not delivered: record where the poll is held, never renew.
+        if([DateTime]::UtcNow -ge $nextNativeTrace -and (nativeTurnComplete $turnLog)){
+            traceDelivery "native_finished poll=$pollState preview=$previewState"
+            $script:nextNativeTrace=[DateTime]::UtcNow.AddSeconds(60)
+        }
+        return
+    }
+    emit preview
+    if([DateTime]::UtcNow -ge $nextNativeTrace -and ($pollState -ne 'reached' -or $previewState -ne 'ok')){
+        traceDelivery "native_running poll=$pollState preview=$previewState"
+        $script:nextNativeTrace=[DateTime]::UtcNow.AddSeconds(60)
     }
 }
 function traceDelivery($stage) {
@@ -465,6 +848,7 @@ function verifiedSend($expected,$target,$before) {
 }
 $phase='connect'
 $dirty=$false
+$script:freshReason=$null
 try {
     $r=[Console]::ReadLine() | ConvertFrom-Json
     reportStage connect
@@ -482,7 +866,7 @@ try {
     $pickerless=$false
     $stableFrames=0
     $readyUntil=[DateTime]::UtcNow.AddSeconds($(if($r.action){3}else{120}))
-    $script:pickerPainted=$false
+    $script:pickerPainted=$revealedReady=$false
     do{
         $doc=elements $win | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Document' -and (val $_).Current.Value -match '^https://gemini\.google\.com/(?:u/\d+/)?app(?:/[a-z0-9_-]*)?(?:\?.*)?$'} | Select-Object -First 1
         if($doc){
@@ -515,11 +899,25 @@ try {
             }else{$stableFrames=0}
             $previousCandidate=$candidate
         }else{$previousCandidate=$null;$stableFrames=0}
+        if(!$revealedReady -and !$flat -and [DateTime]::UtcNow -ge $readyUntil.AddSeconds(-117)){
+            $revealedReady=$true
+            revealWindow {if($doc){refresh};[bool]($doc -and $edit -and $picker)}
+        }
         Start-Sleep -Milliseconds 650
     }while([DateTime]::UtcNow -lt $readyUntil)
     if(!$doc -or !$edit -or (!$picker -and !$pickerless)){$phase='loading';throw 'not ready'}
     $phase='busy'
-    if(!$pickerless -and !(waitForIdleEditor)){throw 'busy'}
+    if(!$pickerless -and !(waitForIdleEditor)){
+        if(!(staleStop (Join-Path $appRoot 'logs\gemini.log'))){throw 'busy'}
+        traceDelivery stale_stop
+        revealWindow {refresh;[bool](idleEditor)}
+        refresh
+        if(!(idleEditor)){
+            if(!(staleStop (Join-Path $appRoot 'logs\gemini.log'))){throw 'busy'}
+            # That chat cannot take another message. The relay resends full context to a new one.
+            if($r.url){$phase='thread';throw 'stale'}
+        }
+    }
     if($r.action -eq 'check-failure'){
         $phase='check-failure'
         # An identical retry may arrive after Gemini has finally shown its failure.
@@ -578,21 +976,42 @@ try {
     }else{
         $phase='new'
         reportStage new
+        traceDelivery new_chat
         if($pickerless){
             refresh
             if((pickerlessCandidate) -cne $previousCandidate){$phase='busy';throw 'busy'}
         }
         $new=$nodes | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Hyperlink' -and $_.Current.Name -match '^(新對話|新对话|新聊天|New chat)$'} | Select-Object -First 1
+        $reloadLog=beginTurnLog (Join-Path $appRoot 'logs\gemini.log')
+        $oldPage=$doc.GetRuntimeId() -join ':'
         press $new
+        $freshUntil=[DateTime]::UtcNow.AddSeconds(45)
+        # Leave room for 70s of verification before the relay's 240s no-progress cutoff.
+        if($freshUntil -gt $readyUntil.AddSeconds(30)){$freshUntil=$readyUntil.AddSeconds(30)}
+        $fresh=$false
         $freshCandidate=$null
         $freshFrames=0
-        for($i=0;$i -lt 16;$i++){
+        $freshReveals=0
+        $freshReveal=[DateTime]::UtcNow.AddSeconds(3)
+        do{
             Start-Sleep -Milliseconds 230
-            refresh
+            try{refresh}catch{
+                if(@(readTurnEvents $reloadLog '\[window_manager\] Reloading Gemini shell').Where({$_}).Count){break}
+                throw
+            }
             if($script:pickerPainted -and (!$flat -or (urlNow) -cne $priorUrl)){throw 'busy'}
-            if((urlNow) -match '/app/?(?:\?.*)?$' -and !$queryCount -and !$answerCount -and (idleEditor)){
+            $blankPage=(urlNow) -match '/app/?(?:\?.*)?$'
+            if($blankPage -and !$queryCount -and !$answerCount -and (idleEditor)){
                 if($script:pickerPainted -and !(pickerlessCandidate -afterPaint)){throw 'busy'}
+                $fresh=$true
                 break
+            }
+            if(!$flat -and $freshReveals -lt 2 -and [DateTime]::UtcNow -ge $freshReveal){
+                # A covered new chat does not finish drawing its controls until it is shown.
+                $freshReveals++
+                revealWindow {refresh;[bool]((urlNow) -match '/app/?(?:\?.*)?$' -and !$queryCount -and !$answerCount -and (idleEditor))}
+                $freshReveal=[DateTime]::UtcNow.AddSeconds(10)
+                continue
             }
             if($script:pickerPainted -or $picker -or !$flat){$freshFrames=0;continue}
             $current=pickerlessCandidate
@@ -601,10 +1020,20 @@ try {
             $freshCandidate=$current
             if((++$freshFrames) -ge 5){
                 recoverFreshPicker $current
+                $fresh=$true
                 break
             }
+        }while([DateTime]::UtcNow -lt $freshUntil)
+        if(followReload $reloadLog $oldPage){$fresh=$true}
+        if(!$fresh){
+            $script:freshReason=if(!$blankPage){'address'}
+                elseif($queryCount -or $answerCount){'history'}
+                elseif(!$edit){'editor'}
+                elseif($edit.Current.ClassName -notmatch '\bql-blank\b'){'draft'}
+                elseif(!$picker){'picker'}
+                else{'controls'}
+            throw 'not fresh'
         }
-        if($i -ge 16){throw 'not fresh'}
     }
     $target=urlNow
     $before=$queryCount
@@ -670,14 +1099,20 @@ try {
     press $send
     traceDelivery invoked
     $acknowledged=$false
+    $mismatchSince=$null
+    $mismatchLogged=$false
     $phase='response'
     $last=''
     $lastChange=[DateTime]::UtcNow
     $lastProgressText=''
+    $publish=@{}
     $errorRead=$false
     $recoveryChecks=0
     $strictReadback=$false
     $searchSeen=$false
+    $labelDeadline=$null
+    $prefix=($r.prompt -replace '\s+',' ').Trim()
+    $prefix=$prefix.Substring(0,[Math]::Min(90,$prefix.Length))
     $reloaded=$false
     $emptySince=$null
     $away=$false
@@ -687,21 +1122,36 @@ try {
     $readyReply=$null
     $emptyReadFor=$null
     $until=[DateTime]::UtcNow.AddMinutes(9)
-    $nextPreviewCheck=$nextPreviewTrace=[DateTime]::MinValue
+    $nextPreviewCheck=$nextPreviewTrace=$nextNativeCheck=$nextNativeTrace=[DateTime]::MinValue
+    $pollState=$previewState='none'
+    $endedSince=$finishedAt=$null
+    $reveals=0
+    $nextReveal=[DateTime]::MinValue
     # In relay mode watch_stream owns the idle deadline. Keep a standalone
     # worker bounded if it has no supervisor.
     while($r.watchPreview -or [DateTime]::UtcNow -lt $until){
         Start-Sleep -Milliseconds 480
         # Every skipped poll breaks confirmation, including an empty or unrelated tree.
+        $previousBlocks=$publish.pending
+        $publish.pending=$null
         $previousReady=$readyReply
         $readyReply=$null
         $previousEmpty=$emptySince
+        $previousEnded=$endedSince
+        $endedSince=$null
         if(!$previousEmpty){$emptyReadFor=$null}
         $emptySince=$null
+        reportNativeTurn
+        $pollState='away'
         if(!(pollOriginal)){continue}
         if($flat){$deferReply=$true}
         $u=urlNow
         if($lockedUrl -and $u -cne $lockedUrl){$away=$true;continue}
+        if(revealFinished){
+            # Keep the blank-turn clock running; read the freshly painted page on the next poll.
+            $endedSince=$previousEnded
+            continue
+        }
         if($queryCount -gt $before+1 -or $answerCount -gt $before+1){throw 'interrupted'}
         # Hidden Chromium can strand a Stop button, an empty panel or a
         # partial response. Recover before the relay's 240 s idle timeout.
@@ -724,31 +1174,84 @@ try {
                 }
             }
         }
-        if($queryCount -ne $before+1 -or ($answerCount -ne $before+1 -and !$r.watchPreview)){continue}
-        if(!$queries.Count){continue}
+        $pollState="turns:$queryCount/$($before+1)"
+        if($queryCount -ne $before+1){continue}
+        $pollState='address'
         if((urlNow) -cne $u){$away=[bool]$lockedUrl;continue}
-        if($u -notmatch '/app/[a-z0-9_-]+'){continue}
-        if(!$lockedUrl -and $u -eq $priorUrl){continue}
-        if(!$lockedUrl -or !$acknowledged -or $flat -or $reloaded -or $strictReadback -or $deferReply -or $r.watchPreview){
-            if($flat){$q=$queries[-1]}else{
-                $q=elements $queries[-1] | Where-Object {$_.Current.ClassName -match 'screen-reader-user-query-label'} | Select-Object -First 1
+        if($u -notmatch '/app/[a-z0-9_-]+'){
+            # A new chat keeps the blank address until its reply starts, which can take
+            # minutes. Confirm the full question only; never lock or publish from here.
+            if(!$acknowledged -and !$lockedUrl -and !$before -and $u -ceq $target -and $queries.Count){
+                $q=if($flat){$queries[-1]}else{
+                    elements $queries[-1] | Where-Object {$_.Current.ClassName -match 'screen-reader-user-query-label'} | Select-Object -First 1
+                }
+                if((sameQuestion $q $r.prompt) -and (urlNow) -ceq $target){
+                    $acknowledged=$true
+                    traceDelivery confirmed_unaddressed
+                    reportStage sent
+                }
             }
-            if($reloaded -and $q.Current.Name -cne $savedLabel){throw 'reloaded query changed'}
-            $prefix=($r.prompt -replace '\s+',' ').Trim()
-            $prefix=$prefix.Substring(0,[Math]::Min(90,$prefix.Length))
-            if(!$q -or !($q.Current.Name -replace '\s+',' ').Contains($prefix)){throw 'query mismatch'}
+            # Gemini can end a turn without ever saving a chat or writing a word. A readable
+            # window must show our question, no text and no Stop for a full minute after that.
+            if($acknowledged -and !$lockedUrl -and !$flat -and $u -ceq $target -and $queries.Count -and
+               !(byName '^(停止回覆|停止生成|停止回答|Stop response|Stop generating)$') -and (nativeTurnComplete $turnLog)){
+                $q=elements $queries[-1] | Where-Object {$_.Current.ClassName -match 'screen-reader-user-query-label'} | Select-Object -First 1
+                $shown=if($answerCount){answerText (elements $answers[-1])}
+                if(!$shown -and (sameQuestion $q $r.prompt) -and (urlNow) -ceq $target){
+                    $endedSince=if($previousEnded){$previousEnded}else{[DateTime]::UtcNow}
+                    if([DateTime]::UtcNow -ge $endedSince.AddSeconds(60)){
+                        traceDelivery native_empty
+                        $phase='empty-turn'
+                        throw 'Gemini ended without an answer'
+                    }
+                }
+            }
+            continue
+        }
+        if(!$lockedUrl -and $u -eq $priorUrl){continue}
+        $pollState='question'
+        if(!$lockedUrl -or !$acknowledged -or $flat -or $reloaded -or $strictReadback -or $deferReply -or $r.watchPreview){
+            $q=$null
+            if($queries.Count){
+                if($flat){$q=$queries[-1]}else{
+                    $q=elements $queries[-1] | Where-Object {$_.Current.ClassName -match 'screen-reader-user-query-label'} | Select-Object -First 1
+                }
+            }
+            if(!$q -or !($q.Current.Name -replace '\s+',' ').Contains($prefix) -or
+               ($reloaded -and $q.Current.Name -cne $savedLabel)){
+                # Retry through pollOriginal: fresh elements, URL and turn counts, never Send.
+                if(!$labelDeadline){$labelDeadline=[DateTime]::UtcNow.AddSeconds(4)}
+                if([DateTime]::UtcNow -lt $labelDeadline){continue}
+                if(!$q){traceDelivery label_missing}else{traceDelivery label_mismatch}
+                throw 'query mismatch'
+            }
+            $labelDeadline=$null
         }
         if($strictReadback){
             if(!(sameQuestion $q $r.prompt)){throw 'recovered question changed'}
             $strictReadback=$false
         }
+        # An early confirmation must hold again at the assigned address.
+        if($acknowledged -and !$lockedUrl -and !(sameQuestion $q $r.prompt)){continue}
         $lockedUrl=$u
+        $pollState='reached'
         # submitted protects against duplicate attempts. The user-facing receipt
         # requires a new turn and full question, not just a successful Invoke.
-        if(!$acknowledged -and $q -and (sameQuestion $q $r.prompt) -and (urlNow) -ceq $lockedUrl){
-            $acknowledged=$true
-            traceDelivery confirmed
-            reportStage sent
+        if(!$acknowledged -and $q){
+            if(sameQuestion $q $r.prompt){
+                $mismatchSince=$null
+                if((urlNow) -ceq $lockedUrl){
+                    $acknowledged=$true
+                    traceDelivery confirmed
+                    reportStage sent
+                }
+            }elseif(!$mismatchLogged){
+                if(!$mismatchSince){$mismatchSince=[DateTime]::UtcNow}
+                elseif(([DateTime]::UtcNow-$mismatchSince).TotalSeconds -ge 10){
+                    $mismatchLogged=$true
+                    traceDelivery question_mismatch
+                }
+            }
         }
         if($answerCount -ne $before+1){
             reportPreview @() ''
@@ -765,18 +1268,28 @@ try {
         }else{
             $items=elements $answers[-1]
         }
-        $reply=answerText $items
+        $capture=@{roots=@()}
+        $reply=answerText $items $capture
         reportPreview $items $reply
+        if(!$searchSeen -and ($items | Where-Object {
+            $_.Current.ControlType.ProgrammaticName -eq 'ControlType.StatusBar' -and
+            $_.Current.Name -match '^(正在搜尋網路|正在搜索网络|正在搜索网页|正在搜尋網頁|Searching the web)[.…]*$'
+        } | Select-Object -First 1)){
+            $searchSeen=$true
+            reportStage search
+        }
         if(!$reply){
-            # Only match an explicit status in this verified turn, never reply text or a previous turn.
-            if($r.progress -and !$searchSeen -and ($items | Where-Object {
-                $_.Current.ControlType.ProgrammaticName -eq 'ControlType.StatusBar' -and
-                $_.Current.Name -match '^(正在搜尋網路|正在搜索网络|正在搜索网页|正在搜尋網頁|Searching the web)[.…]*$'
-            })){
-                $searchSeen=$true
-                reportStage search
-            }
             $last=''
+            # Gemini's own log says this turn is over, yet a readable window shows no answer.
+            if(!$flat -and $acknowledged -and $q -and (nativeTurnComplete $turnLog) -and
+               (sameQuestion $q $r.prompt) -and (urlNow) -ceq $lockedUrl){
+                $endedSince=if($previousEnded){$previousEnded}else{[DateTime]::UtcNow}
+                if([DateTime]::UtcNow -ge $endedSince.AddSeconds(60)){
+                    traceDelivery native_blank
+                    $phase='blank-turn'
+                    throw 'Gemini finished without showing an answer'
+                }
+            }
             if($flat -and (idleEditor) -and
                (byClass '\bspeech_dictation_mic_button\b') -and
                ($items | Where-Object {$_.Current.ClassName -match '^markdown '}) -and
@@ -811,17 +1324,20 @@ try {
             ($_.Current.Name -match '^(答得好|Good response|好的回答|有待加強|有待加强|Bad response|不好的回答)$' -or
              (!$flat -and !$deferReply -and $_.Current.Name -match '^(複製|复制|Copy)$'))
         } | Select-Object -First 1
+        # Text typed after our confirmed send belongs to the user. It hides the mic and the
+        # blank editor, but cannot unfinish this rated answer. Never read, clear or send it.
+        $drafting=$acknowledged -and $edit -and $edit.Current.ClassName -notmatch '\bql-blank\b'
         if($deferReply){
             # A user can take over the window during paint. Copy alone is never proof.
             $done=$done -and $null -ne $blankValue -and !(incompleteToolReply $reply) -and
                 !($items | Where-Object {$_.Current.ClassName -match '^markdown .*\banimate\b'}) -and
-                (idleEditor) -and (sameQuestion $q $r.prompt) -and
-                [string]::Equals((val $edit).Current.Value,$blankValue,[StringComparison]::Ordinal)
+                (sameQuestion $q $r.prompt) -and ($drafting -or ((idleEditor) -and
+                [string]::Equals((val $edit).Current.Value,$blankValue,[StringComparison]::Ordinal)))
         }
         if($flat){
             # Mic and live region can appear before Stop. Keep the feedback check.
             $done=$done -and !($items | Where-Object {$_.Current.ClassName -match '^markdown .*\banimate\b'}) -and
-                (idleEditor) -and (byClass '\bspeech_dictation_mic_button\b') -and
+                ($drafting -or ((idleEditor) -and (byClass '\bspeech_dictation_mic_button\b'))) -and
                 ($items | Where-Object {$_.Current.ClassName -match '^hotline-card-live-region\b'})
         }
         # A failed minimized response may permanently retain "animate" and never show rating controls.
@@ -878,11 +1394,18 @@ try {
             if([string]::Equals($reply,$last,[StringComparison]::Ordinal) -and
                (!$deferReply -or [string]::Equals($reply,$previousReady,[StringComparison]::Ordinal))){
                 traceDelivery completed
+                # Always render the verified tree independently of progressive delivery.
+                $outputText=markdownReply $items $reply
+                if(!$r.snapshotProgress){emit chunk $outputText}
+                elseif(![string]::Equals($outputText,$lastProgressText,[StringComparison]::Ordinal)){emit snapshot $outputText}
+                traceDelivery ("native_search_observed="+[int]$searchSeen)
+                $searchSeen=$null
                 emit done $lockedUrl ($before+1)
                 exit 0
             }
         }
         if((urlNow) -cne $lockedUrl){$away=$true;continue}
+        mdPublish $capture.roots $reply $publish $previousBlocks
         if(!$last){reportStage receiving}
         if(![string]::Equals($last,$reply,[StringComparison]::Ordinal)){
             # Reading the same text again does not reset watch_stream's idle deadline.
@@ -890,16 +1413,15 @@ try {
                 if(!$lastProgressText){traceDelivery firstText}
                 $lastProgressText=$reply
                 $lastChange=[DateTime]::UtcNow
-                if($deferReply -and $r.snapshotProgress){
-                    # Internal snapshots refresh the watchdog, not the SSE content stream.
-                    emit snapshot $reply
-                }else{emit chunk $reply}
+                # Watchdog only, never commit a draft prefix to SSE.
+                if($r.snapshotProgress){emit snapshot $reply}
             }
             $last=$reply
         }
     }
     throw 'timeout'
 }catch{
+    if($null -ne $searchSeen){traceDelivery ("native_search_observed="+[int]$searchSeen)}
     if($env:GEMINI_DESKTOP_TEST){[Console]::Error.WriteLine("phase=$phase line=$($_.InvocationInfo.ScriptLineNumber) code=$($_.FullyQualifiedErrorId)")}
     # The worker's stderr is normally discarded. Keep only bounded metadata.
     $failureLine=$_.InvocationInfo.ScriptLineNumber
@@ -908,7 +1430,9 @@ try {
         if((Test-Path -LiteralPath $log) -and (Get-Item -LiteralPath $log).Length -gt 524288){
             Move-Item -LiteralPath $log -Destination "$log.old" -Force
         }
-        Add-Content -LiteralPath $log -Encoding UTF8 -Value ("{0:s} phase={1} line={2} minimized={3}" -f (Get-Date),$phase,$failureLine,$flat)
+        $line="{0:s} phase={1} line={2} minimized={3}" -f (Get-Date),$phase,$failureLine,$flat
+        if($script:freshReason){$line+=" reason=$script:freshReason"}
+        Add-Content -LiteralPath $log -Encoding UTF8 -Value $line
     }catch{}
     # Roll back only a verified, unchanged text write before any send attempt.
     if($dirty -and $phase -eq 'verify' -and !$r.paths){
