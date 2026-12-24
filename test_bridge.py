@@ -53,6 +53,21 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
             await chat(session, "test", ["multiply"], ask=ask, confirm=lambda *_: False)
         session.call_tool.assert_not_awaited()
 
+    async def test_deny_result_keeps_it_local(self):
+        from types import SimpleNamespace
+        session = AsyncMock()
+        tool = SimpleNamespace(name="multiply", description="", inputSchema={})
+        session.list_tools.return_value = SimpleNamespace(tools=[tool], nextCursor=None)
+        session.call_tool.return_value = SimpleNamespace(
+            isError=False, content=[SimpleNamespace(type="text", text="391")])
+        ask = AsyncMock(side_effect=lambda prompt, marker, *args: (marker + CALL, "thread"))
+        decisions = iter([True, False])
+        with self.assertRaisesRegex(RuntimeError, "result was not sent"):
+            await chat(session, "test", ["multiply"], ask=ask,
+                       confirm=lambda *_: next(decisions))
+        session.call_tool.assert_awaited_once_with("multiply", {"a": 17, "b": 23})
+        self.assertEqual(ask.await_count, 1)
+
     def test_reject_wrong_tool_schema_or_marker(self):
         protocol = ToolProtocol({"tools": [{"type": "function", "function": {
             "name": "multiply", "parameters": {"type": "object", "required": ["a", "b"]}

@@ -10,6 +10,10 @@
 
 在交互式 Windows 桌面登录 Gemini，确认输入框为空，没有附件、生成中的回复或首次使用提示。应用应安装在 `%LOCALAPPDATA%\Google\Gemini`。请关闭其他正在控制同一窗口的程序。
 
+**不想用 Git？** [下载最新版](https://github.com/3434449295/gemini-desktop-mcp-bridge/releases/latest) 的 Source code (zip)，解压后双击 [setup.cmd](setup.cmd)。需要 Python 3.12 和 Windows 的 `py` 启动器。脚本在项目内创建或复用 `.venv`，联网安装依赖并运行本地测试，不会向 Gemini 发消息。看到 Ready 后，在解压目录打开终端，运行下方最后一行。若已有其他版本的虚拟环境，请换一个空目录解压。
+
+**使用 Git 和命令行：**
+
 ```powershell
 git clone https://github.com/3434449295/gemini-desktop-mcp-bridge.git
 cd gemini-desktop-mcp-bridge

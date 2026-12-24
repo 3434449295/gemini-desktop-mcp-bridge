@@ -8,6 +8,10 @@ Use local MCP tools from a signed-in Gemini desktop window on Windows. This unof
 
 Use an unlocked Windows desktop with Windows PowerShell 5.1, Python 3.12 and Gemini installed under `%LOCALAPPDATA%\Google\Gemini`. Sign in, handle any first-run dialogs and leave the editor empty. Use only one bridge process at a time.
 
+**Without Git:** Download **Source code (zip)** from the [latest release](https://github.com/3434449295/gemini-desktop-mcp-bridge/releases/latest). Extract to a fresh folder and double-click [setup.cmd](setup.cmd). It uses the Windows `py` launcher, creates or reuses a local Python 3.12 virtual environment, downloads dependencies and runs offline checks without messaging Gemini. When it says Ready, open a terminal in that folder and run the last line below.
+
+**With Git:**
+
 ```powershell
 git clone https://github.com/3434449295/gemini-desktop-mcp-bridge.git
 cd gemini-desktop-mcp-bridge
