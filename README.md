@@ -1,28 +1,48 @@
 # Gemini Desktop MCP Bridge
 
-**让 Windows 上的 Gemini 桌面版调用本地 MCP 工具。** 桌面版提出请求，终端展示参数；你确认后，本地工具才执行。结果发回 Gemini 前，还可以再看一遍并拒绝发送。
+**把 Windows 上的 Gemini 桌面版升级为可调用全套本地 MCP 工具、自带长期记忆与自动换窗续命的桌面代理桥。** 无需 Gemini API Key、无需浏览器扩展，支持 **纯原话转述 + Gemini 原生 MCP 连接器网关（推荐）** 与 **本地 stdio 逐步审批** 两种工作模式。
 
 [English](README.en.md) · [MIT](LICENSE) · Windows PowerShell 5.1 · Python 3.12
 
-这是从个人 DSH 工作流中拆出的独立版本。它使用 Windows UI Automation 操作已登录的 Gemini 窗口，通过官方 MCP Python SDK 连接一个 stdio 服务。**不是 Gemini 原生插件，不是 Google 官方项目，也不是供其他客户端调用 Gemini 的 MCP Server。** 无需安装 DSH、浏览器扩展或配置 Gemini API Key。
+> 这是基于 Windows UI Automation 操作已登录 Gemini 桌面版窗口的独立开源桥接器（非 Google 官方项目）。
 
-## 先跑一个乘法示例
+## 核心功能一览
 
-在交互式 Windows 桌面登录 Gemini，确认输入框为空，没有附件、生成中的回复或首次使用提示。应用应安装在 `%LOCALAPPDATA%\Google\Gemini`。请关闭其他正在控制同一窗口的程序。
+| 功能模块 | 说明 | 对应入口 / 参数 |
+|---|---|---|
+| **纯原话转述** | 不再往输入框塞长段工具协议或 JSON 包装，只发送你的原文，彻底消除草稿冲突和工具协议误触发 | `bridge.py --verbatim` |
+| **原生 Streamable HTTP MCP 网关** | 支持 MCP `2025-11-25`、256 位随机密钥路径 `/mcp-s/<secret>`（默认对 `/.well-known/oauth-*` 返回 `404` 规避反代报错），亦支持可选 OAuth 2.1 + PKCE S256 + DCR | [mcp_http_server.py](mcp_http_server.py) |
+| **本地文件与命令工具** | 默认仅开放只读工具（`list_dir` / `glob_files` / `grep_text` / `read_file`），并硬屏蔽 `.ssh`、`.env`、`.*key*`、`.pem`、`mcp-oauth.json`；按需显式开启写/改与 PowerShell | `--root`、`--enable-write`、`--enable-pwsh` |
+| **`batch_calls` 打包放大额度（5–10×）** | 1 次 MCP 调用顺序打包最多 **20 步**操作（可混排本地工具与上游代理工具，原样保留文本与截图 `image` 块），大幅突破 Google 对单条对话的 MCP 调用次数上限 | 内置首位工具 `batch_calls` |
+| **多路本地 stdio MCP 聚合** | 将 Playwright、Windows UI 操控、Codex 等任意本地 stdio MCP 服务聚合挂载到同一个 Gemini 连接器下，统一带前缀暴露 | [mcp_proxy.py](mcp_proxy.py)、`--upstreams` 或 [mcp-config.example.json](mcp-config.example.json) |
+| **自定义 `@<连接器名>`** | 连接器名称完全自由（如 `@l`、`@mypc`、`@dev`），不写死固定名称，换新对话与横幅放行统一联动 | `--connector <名>`、`--auto-allow-connector <名>` |
+| **确认横幅自动放行（最高 600 次）** | 仅对指定的受信任连接器自动点击 2 键（`拒絕 / 允許`）与 3 键（`不允許 / 允許一次 / 一律允許`，优先 `一律允許`）确认卡片，续跟并回传最终真实回答 | `--auto-allow-connector <名>`（默认关闭） |
+| **自动 / 手动换新对话续命 + 防失忆** | 单条对话工具调用额度耗尽（或发送 `/newchat`、`换新对话：...`）时，自动携带「原始目标 + 累计进展 `rolling_summary` + 最近历史摘要 + `@<连接器名>`」开新对话续跑；连续换多次也不丢早期决策，发送前失败自动回滚不丢原会话 | `--auto-rollover`、`--rollover-budget` |
+| **Markdown 长期记忆读写闭环** | 配合 Gemini「給 Gemini 的說明」与服务端 `--memory-file` / `--memory-write-file`，新对话自动读取规则/记忆 `.md`，并在获得新决策、偏好或踩坑结论时自动追加写回记忆 `.md` | `--memory-file`、`--memory-write-file` |
+| **一键启动、配置化与健康检查** | 支持单个 JSON 文件统一管理目录、记忆文件与上游 MCP，提供 `/healthz` 自检接口与 PowerShell 一键启动脚本 | [mcp-config.example.json](mcp-config.example.json)、[start_mcp.ps1](start_mcp.ps1)、`/healthz` |
+| **后台桌面稳健交互** | 支持窗口被覆盖（推荐）或最小化无焦点恢复；修复长对话 `turn-content-visibility` 轮次裁剪、绑定轮数自动对齐与非 `/app` 子页恢复 | [gemini_desktop.ps1](gemini_desktop.ps1) |
+| **本地 stdio 人工逐步审批模式** | 不使用公网连接器时，也可直接连接本机 stdio MCP，由终端逐次展示参数与结果、输入 `yes` 后才执行与回传 | `bridge.py --allow <工具> --server <命令>` |
 
-**不想用 Git？** [下载 main 分支 ZIP](https://github.com/3434449295/gemini-desktop-mcp-bridge/archive/refs/heads/main.zip)，解压后双击 [setup.cmd](setup.cmd)。需要 Python 3.12 和 Windows 的 `py` 启动器。脚本在项目内创建或复用 `.venv`，联网安装依赖并运行本地测试，不会向 Gemini 发消息。看到 Ready 后，在解压目录打开终端，运行下方最后一行。若已有其他版本的虚拟环境，请换一个空目录解压。
+## 快速开始（两种模式）
 
-**使用 Git 和命令行：**
+在交互式 Windows 桌面登录 Gemini，确认应用安装在 `%LOCALAPPDATA%\Google\Gemini`、输入框为空，并关闭其他正在控制同一窗口的程序。
 
-```powershell
-git clone https://github.com/3434449295/gemini-desktop-mcp-bridge.git
-cd gemini-desktop-mcp-bridge
-py -3.12 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe bridge.py "请务必调用 multiply 工具计算 17 乘以 23，再告诉我结果。"
-```
+**安装依赖（任选其一）：**
+- **不想用 Git**：[下载 main 分支 ZIP](https://github.com/3434449295/gemini-desktop-mcp-bridge/archive/refs/heads/main.zip)，解压后双击 [setup.cmd](setup.cmd)（需要 Python 3.12 与 Windows `py` 启动器，自动创建 `.venv` 并跑离线自测，不会向 Gemini 发消息）。
+- **使用 Git**：
+  ```powershell
+  git clone https://github.com/3434449295/gemini-desktop-mcp-bridge.git
+  cd gemini-desktop-mcp-bridge
+  py -3.12 -m venv .venv
+  .\.venv\Scripts\python.exe -m pip install -r requirements.txt
+  ```
 
-示例只启动随仓库提供的 [乘法服务](demo_server.py)。若 Gemini 提出调用，先检查工具名和两个参数，再输入 `yes`。看到工具结果 `391` 后，再输入一次 `yes` 将其发回原对话。其他输入会取消。**如果直接看到了答案，没有出现确认提示，说明模型自行回答了，没有执行工具。**
+- 想用**原生 MCP + 纯原话 + 长期记忆 + 自动换新对话**：直接看下一节「[原话转述 + Gemini 原生自定义 MCP 连接器（推荐）](#原话转述--gemini-原生自定义-mcp-连接器推荐)」。
+- 想零配置先体验**本地 stdio 人工审批模式**，运行随仓库附带的 [乘法服务](demo_server.py)：
+  ```powershell
+  .\.venv\Scripts\python.exe bridge.py "请务必调用 multiply 工具计算 17 乘以 23，再告诉我结果。"
+  ```
+  若 Gemini 提出调用，先检查工具名和两个参数再输入 `yes`；看到工具结果 `391` 后再输入一次 `yes` 发回原对话（其他输入会取消；直接出答案说明模型未调工具）。
 
 ## 跨进程续聊（可选）
 
@@ -33,7 +53,7 @@ py -3.12 -m venv .venv
 
 不加选项时仍然每次新建。创建和续聊分开：`--new-session` 不覆盖已有名称，`--session` 不会因为拼错名字而新建。名称区分大小写，放在 `--server` 前。续聊前确认 Gemini 登录的是原账号。桥接器只核对保存的完整地址和问答数；如当前页面不同，只尝试唯一匹配该地址的侧栏链接，不按标题猜测。核对失败请手动打开原对话再试。
 
-`%LOCALAPPDATA%\GeminiDesktopMcpBridge\sessions` 下保存名称摘要、地址、轮次和待确认状态，不保存对话正文。首次发送中断且地址未知时，该名称会被锁定。先检查 Gemini 历史，不要重复提交。长回复期间只有确认界面仍在处理时才定期报告进度；回复消失不会自动重发。
+`%LOCALAPPDATA%\GeminiDesktopMcpBridge\sessions` 下保存会话名称摘要、绑定 URL、轮次与待确认状态；启用 `--verbatim` 续聊与 `--auto-rollover` 时，还会保存截断后的精简对话历史与累计进展 `rolling_summary`（用于换新对话防失忆）。首次发送中断且地址未知时该名称会被锁定，请先检查 Gemini 历史，不要重复提交。长回复期间只有确认界面仍在处理时才定期报告进度；回复消失不会自动重发。
 
 ## 原话转述 + Gemini 原生自定义 MCP 连接器（推荐）
 
@@ -145,6 +165,24 @@ Google 云端会直接访问该地址，必须使用**公开受信任 CA 签发�
 - **窗口覆盖与最小化**：推荐让 Gemini 窗口保持打开并被其他窗口**遮挡在后台**（最快最稳，不抢焦点）；最小化到任务栏也可用，但 Chromium 会被系统节流，响应与横幅弹出通常会慢几秒。
 
 > **安全边界**：`mcp_http_server.py` 默认仅暴露只读工具且硬屏蔽 `.ssh`、`.env`、`.*key*`、`.pem`、`mcp-oauth.json` 等敏感文件；`--enable-write`、`--enable-pwsh` 与 `--upstreams` 会让持有密钥路径的云端请求操作本机，请务必仅在受信任 HTTPS 后按需开启，绝不公开 `/mcp-s/<secret>` 地址。
+
+### 常用命令行参数速查
+
+**`bridge.py`（发消息与会话控制）**
+- `--verbatim`：纯原话转述，不注入任何工具协议。
+- `--connector <名>`：自定义 Gemini 原生连接器名（如 `mypc` / `@mypc`），用于换新对话自动补前缀。
+- `--auto-allow-connector <名>`：仅对该连接器自动点 2 键/3 键确认横幅（上限 600 次，默认关闭）。
+- `--auto-rollover` / `--rollover-budget <字数>`：单对话工具次数耗尽（或发送 `/newchat`、`换新对话：...`）时自动带滚动摘要开新对话续命。
+- `--new-session <名>` / `--session <名>`：新建或精确续聊命名会话。
+- `--model <菜单名>` / `--effort low|medium|high`：指定桌面版模型与思考强度。
+
+**`mcp_http_server.py`（本地 Streamable HTTP MCP 网关）**
+- `--config <json>`：使用统一配置文件（参考 [mcp-config.example.json](mcp-config.example.json)）。
+- `--root <目录>`：允许访问的本地根目录（可多次指定，默认当前目录）。
+- `--enable-write` / `--enable-pwsh`：显式开放 `write_file` / `edit_file` 与 `run_pwsh`。
+- `--upstreams <json>`：挂载多个本地 stdio MCP 服务（自动带 `<prefix>__` 命名空间）。
+- `--memory-file <md>` / `--memory-write-file <md>`：向 MCP `initialize.instructions` 注入首次必读规则/记忆 `.md` 与写回目标 `.md`。
+- `--public-url <https://...>` / `--oauth`：打印可直接粘贴的完整接入网址，或开启 OAuth 2.1 模式。
 
 ## 换成自己的 MCP 服务（本地 stdio 注入模式）
 

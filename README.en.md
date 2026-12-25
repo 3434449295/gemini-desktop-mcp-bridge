@@ -1,8 +1,27 @@
 # Gemini Desktop MCP Bridge
 
-[简体中文](README.md) · [MIT](LICENSE)
+**Turn Gemini Desktop on Windows into a full local MCP agent with batched tool calls, multi-MCP aggregation, Markdown long-term memory, and automatic fresh-chat rollover.** No Gemini API key or browser extension required. Supports both **Verbatim + Gemini Native MCP Connector Gateway (recommended)** and **local stdio step-by-step approval**.
 
-Use local MCP tools from a signed-in Gemini desktop window on Windows. This unofficial **MCP client** uses Windows UI Automation, not a native Gemini plug-in or an API server. It does not require DSH, a browser extension or a Gemini API key.
+[简体中文](README.md) · [MIT](LICENSE) · Windows PowerShell 5.1 · Python 3.12
+
+> Unofficial Windows UI Automation bridge for the signed-in Gemini desktop app (not a Google project).
+
+## Feature Overview
+
+| Feature | What it does | Entry / Flags |
+|---|---|---|
+| **Verbatim messaging** | Sends your raw prompt directly with zero injected tool protocol or JSON wrapper | `bridge.py --verbatim` |
+| **Native Streamable HTTP MCP gateway** | Supports MCP `2025-11-25`, 256-bit secret path `/mcp-s/<secret>` (`404` on `/.well-known/oauth-*` for reverse proxies), plus optional OAuth 2.1 + PKCE S256 + DCR | [mcp_http_server.py](mcp_http_server.py) |
+| **Local workspace & shell tools** | Read-only by default (`list_dir`, `glob_files`, `grep_text`, `read_file`) with sensitive path denylist (`.ssh`, `.env`, `.*key*`, `.pem`, `mcp-oauth.json`); opt-in write/edit/PowerShell | `--root`, `--enable-write`, `--enable-pwsh` |
+| **`batch_calls` (5–10× call budget)** | Bundles up to **20 sequential tool calls in ONE MCP invocation** across local & proxied tools (preserving text + `image` blocks) to stretch Google's per-chat tool limit | Built-in `batch_calls` |
+| **Multi-server stdio MCP proxy** | Aggregates Playwright, Windows UI, Codex, or any local stdio MCP behind a single Gemini connector | [mcp_proxy.py](mcp_proxy.py), `--upstreams`, [mcp-config.example.json](mcp-config.example.json) |
+| **Custom `@<connector>` naming** | Use any connector name (`@l`, `@mypc`, `@dev`, etc.) across prompts, auto-allow, and rollover | `--connector NAME`, `--auto-allow-connector NAME` |
+| **Auto-allow banner (up to 600 hops)** | Opt-in auto-click on 2-button (`Decline / Allow`) and 3-button (`Don't allow / Allow once / Always allow`, preferring `Always allow`) cards only for your named connector | `--auto-allow-connector NAME` (off by default) |
+| **Auto/manual chat rollover + anti-amnesia** | On per-chat tool quota exhaustion (or `/newchat`), opens a fresh chat carrying the original goal, cumulative `rolling_summary` (survives multiple rollovers), recent history, and `@<connector>`, with pre-submit rollback on UI errors | `--auto-rollover`, `--rollover-budget` |
+| **Markdown long-term memory loop** | Combines Gemini **Saved Info** with `--memory-file` / `--memory-write-file` so fresh chats read rules/memory `.md` on first call and append durable lessons/decisions back | `--memory-file`, `--memory-write-file` |
+| **Unified JSON config, helper script & `/healthz`** | Configure roots, memory files, and upstreams in one JSON file with a ready-to-use launcher and health check | [mcp-config.example.json](mcp-config.example.json), [start_mcp.ps1](start_mcp.ps1), `/healthz` |
+| **Reliable background desktop automation** | Works while covered behind other windows (recommended) or minimized; handles long-chat `turn-content-visibility` turn counts, turn-count resync, and non-`/app` subpage recovery | [gemini_desktop.ps1](gemini_desktop.ps1) |
+| **Local stdio manual-approval mode** | Run trusted local stdio MCP servers with terminal confirmation (`yes`) before each call and before sending results back | `bridge.py --allow TOOL --server CMD` |
 
 ## Try it
 
@@ -84,7 +103,7 @@ Read-only tools (`batch_calls`, `list_dir`, `glob_files`, `grep_text`, `read_fil
 
 Without either flag each run starts a new chat. Put the case-sensitive name before `--server`. Creation never overwrites a name; resume never creates a missing one. Stay signed in to the original account. The bridge checks the exact URL and turn count, using only a unique matching sidebar link if needed. Open the original chat manually if the check fails.
 
-Files in `%LOCALAPPDATA%\GeminiDesktopMcpBridge\sessions` contain a name digest, URL, count and pending state, not the transcript. A first submission interrupted before its URL is known blocks reuse. Check Gemini history before doing anything else. Long replies report periodic progress only on verified activity. The bridge never automatically resends a disappeared turn.
+Files in `%LOCALAPPDATA%\GeminiDesktopMcpBridge\sessions` store a name digest, URL, turn count, pending state, and (when using `--verbatim` sessions / `--auto-rollover`) truncated recent history plus cumulative `rolling_summary` for anti-amnesia chat rollovers. A first submission interrupted before its URL is known blocks reuse. Check Gemini history before doing anything else. Long replies report periodic progress only on verified activity. The bridge never automatically resends a disappeared turn.
 
 ## Design and limits
 
