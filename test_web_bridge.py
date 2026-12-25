@@ -149,6 +149,47 @@ class WebBridgeTests(unittest.TestCase):
         self.assertEqual(done[0]["reply"], "done via mcp")
         self.assertTrue(any(act == "poll_latest_response_state" and args == ("mypc",) for act, args in calls))
 
+    def test_ext_engine_long_thinking_never_truncates_on_stub_or_1000_ticks(self):
+        eng = object.__new__(ExtensionBrowserEngine)
+        eng.lock = asyncio.Lock()
+        eng.slot = "main"
+        eng.role = "main"
+        eng._stop_seq = 0
+        eng.stop_requested = False
+        eng._last_url = "https://gemini.google.com/app/longthink99"
+        eng.log_fn = None
+        eng._supports_latest_poll = lambda: True
+
+        poll_seq = (
+            [{"count": 1, "generating": True, "latest": {"text": "Thinking...", "thought": "analyzing", "images": []}}]
+            + [{"count": 1, "generating": True, "latest": {"text": "draft lead", "thought": "", "images": []}}] * 1050
+            + [{"count": 1, "generating": False, "latest": {"text": "draft lead", "thought": "", "images": []}}] * 2
+            + [{"count": 1, "generating": True, "latest": {"text": "Complete final answer after long thinking.", "images": []}}]
+            + [{"count": 1, "generating": False, "latest": {"text": "Complete final answer after long thinking.", "images": []}}] * 10
+        )
+
+        async def fake_exec(action, *args, timeout=20.0):
+            if action == "poll_latest_response_state":
+                return poll_seq.pop(0) if poll_seq else {"count": 1, "generating": False, "latest": {"text": "Complete final answer after long thinking.", "images": []}}
+            raise AssertionError(f"Unexpected action: {action}")
+
+        eng._exec = fake_exec
+        eng._submit_prompt_locked = AsyncMock(return_value=(0, None))
+        eng._is_generating = AsyncMock(return_value=False)
+        eng._compose_response = AsyncMock(side_effect=lambda txt, imgs, **kw: txt)
+
+        async def fast_sleep(_sec):
+            return None
+
+        with patch("ext_engine.asyncio.sleep", side_effect=fast_sleep):
+            evts = asyncio.run(self._collect(eng.send_chat_stream("deep dive", None)))
+
+        self.assertTrue(any(e.get("type") == "thought" and "analyzing" in e.get("text", "") for e in evts))
+        self.assertFalse(any(e.get("type") == "chunk" and e.get("text") == "Thinking..." for e in evts))
+        done = [e for e in evts if e.get("type") == "done"]
+        self.assertEqual(len(done), 1)
+        self.assertEqual(done[0]["reply"], "Complete final answer after long thinking.")
+
     def test_bridge_run_routes_web_vs_desktop(self):
         async def run():
             web_mock = AsyncMock(return_value=("web-ok", "https://gemini.google.com/app/w1"))

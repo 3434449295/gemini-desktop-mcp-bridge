@@ -26,11 +26,26 @@ def _default_auto_allow_connector() -> str:
     return ""
 
 
+_TRANSIENT_PROGRESS_TEXTS = {
+    "正在搜尋網路", "正在搜索网络", "正在搜索网页", "正在搜尋網頁", "searching the web", "搜尋中", "搜索中",
+    "正在思考", "思考中", "顯示思路", "显示思路", "顯示思考過程", "显示思考过程", "思考過程", "思考过程",
+    "載入中", "加载中", "正在載入", "正在加载", "分析中", "正在分析", "處理中", "处理中",
+    "稍候", "請稍候", "请稍候", "thinking", "loading", "analyzing", "processing",
+    "just a sec", "one moment", "show thinking", "working",
+}
+
+
 def is_search_progress(text: str) -> bool:
     """Match only a standalone Gemini search status, not a reply mentioning it."""
     return str(text or "").strip().rstrip(".…").strip() in {
         "正在搜尋網路", "正在搜索网络", "正在搜索网页", "正在搜尋網頁", "Searching the web"
     }
+
+
+def is_transient_progress(text: str) -> bool:
+    """Match standalone Gemini thinking/loading/search status stubs so they never masquerade as reply text."""
+    norm = " ".join(str(text or "").strip().rstrip(".…!！").strip().split()).lower()
+    return norm in _TRANSIENT_PROGRESS_TEXTS
 
 
 def _effort_key(text: str) -> str:
@@ -1163,7 +1178,7 @@ class ExtensionBrowserEngine:
                 yield {"type": "submitted"}
                 yield {"type": "status", "text": "✓ 电脑 Edge 已收到，正在思考…" if confirmed else "已提交到 Edge，等待 Gemini 响应…"}
 
-                deadline = time.time() + 600.0
+                deadline = time.time() + 1200.0
                 last_ping = time.time()
                 last_wait_status = last_generation_signal = time.time()
                 last_text = ""
@@ -1175,6 +1190,7 @@ class ExtensionBrowserEngine:
                 unchanged_ticks = 0
                 poll_timeouts = 0
                 mcp_allows = 0
+                saw_generating = False
                 allow_conn = (
                     _default_auto_allow_connector()
                     if auto_allow_connector is None
@@ -1218,7 +1234,7 @@ class ExtensionBrowserEngine:
                         unchanged_ticks = 0
                         if item.get("_mcp_allowed"):
                             mcp_allows += 1
-                            deadline = time.time() + 600.0
+                            deadline = max(deadline, time.time() + 600.0)
                             last_text = ""
                             last_thought = ""
                             last_imgs = []
@@ -1231,9 +1247,11 @@ class ExtensionBrowserEngine:
                             last_generation_signal = time.time()
                             yield {"type": "generating"}
                         continue
-                    if polled_gen and time.time() - last_generation_signal >= 5.0:
-                        last_generation_signal = time.time()
-                        yield {"type": "generating"}
+                    if polled_gen:
+                        saw_generating = True
+                        if time.time() - last_generation_signal >= 5.0:
+                            last_generation_signal = time.time()
+                            yield {"type": "generating"}
                     if cur_cnt < before_count:
                         before_count = cur_cnt
                     if cur_cnt > before_count and item is not None:
@@ -1242,18 +1260,21 @@ class ExtensionBrowserEngine:
                         imgs = item.get("images", []) if isinstance(item, dict) else []
                         has_svg = bool(item.get("has_svg_block", False)) if isinstance(item, dict) else False
                         has_gen_img = bool(item.get("has_generated_img", False)) if isinstance(item, dict) else False
-                        if is_search_progress(txt) and not (imgs or has_svg or has_gen_img):
+                        transient_txt = is_transient_progress(txt) and not (imgs or has_svg or has_gen_img)
+                        if thought and thought != last_thought and (not txt or transient_txt) and not imgs and not has_svg:
+                            last_thought = thought
+                            deadline = max(deadline, time.time() + 600.0)
+                            yield {"type": "thought", "text": thought}
+                            yield {"type": "status", "text": f"💭 思考摘要：{thought[:80]}"}
+                        if transient_txt:
                             stable_ticks = unchanged_ticks = 0
                             if time.time() - last_wait_status >= 5.0:
                                 last_wait_status = time.time()
                                 yield {"type": "status", "text": txt}
                             continue
-                        if thought and thought != last_thought and not txt and not imgs and not has_svg:
-                            last_thought = thought
-                            yield {"type": "thought", "text": thought}
-                            yield {"type": "status", "text": f"💭 思考摘要：{thought[:80]}"}
                         if txt != last_text or imgs != last_imgs or has_svg != last_has_svg or has_gen_img != last_has_gen_img:
                             last_text, last_imgs, last_has_svg, last_has_gen_img = txt, imgs, has_svg, has_gen_img
+                            deadline = max(deadline, time.time() + 600.0)
                             stable_ticks = 0
                             unchanged_ticks = 0
                             if has_svg and (not txt or txt.strip() == "SVG"):
@@ -1271,35 +1292,40 @@ class ExtensionBrowserEngine:
                         elif txt or imgs or has_svg or has_gen_img:
                             unchanged_ticks += 1
                             generating = polled_gen if polled_gen is not None else await self._is_generating()
-                            if not generating or unchanged_ticks >= 1000:
-                                stable_ticks += 1
-                                stripped_txt = (txt or "").lstrip()
-                                incomplete_call = (
-                                    stripped_txt.startswith("DSH_CALL")
-                                    and ("{" not in stripped_txt or stripped_txt.count("{") > stripped_txt.count("}"))
+                            if generating:
+                                # Never truncate a long-thinking or tool-calling reply while Gemini is still generating.
+                                saw_generating = True
+                                stable_ticks = 0
+                                continue
+                            stable_ticks += 1
+                            stripped_txt = (txt or "").lstrip()
+                            incomplete_call = (
+                                stripped_txt.startswith("DSH_CALL")
+                                and ("{" not in stripped_txt or stripped_txt.count("{") > stripped_txt.count("}"))
+                            )
+                            is_short_text = len(stripped_txt) < 80 and not (imgs or has_svg or has_gen_img)
+                            req_stable = 25 if incomplete_call else ((6 if is_short_text else 3) if saw_generating else 2)
+                            if stable_ticks >= req_stable:
+                                need_extra = (
+                                    has_svg
+                                    or has_gen_img
+                                    or bool(imgs)
+                                    or "<svg" in (txt or "").lower()
+                                    or "image_generation_content/" in (txt or "")
+                                    or not (txt or "").strip()
                                 )
-                                req_stable = 25 if (incomplete_call and not generating and unchanged_ticks < 1000) else 2
-                                if stable_ticks >= req_stable:
-                                    need_extra = (
-                                        has_svg
-                                        or has_gen_img
-                                        or bool(imgs)
-                                        or "<svg" in (txt or "").lower()
-                                        or "image_generation_content/" in (txt or "")
-                                        or not (txt or "").strip()
-                                    )
-                                    final_txt = await self._compose_response(
-                                        txt,
-                                        imgs,
-                                        capture_extra=True,
-                                        has_extra_hint=need_extra,
-                                        has_svg=has_svg,
-                                        has_gen_img=has_gen_img,
-                                    )
-                                    final_status = "done"
-                                    reply_len = len(final_txt or "")
-                                    yield {"type": "done", "reply": final_txt or "(空回复)", "gemini_url": self._last_url}
-                                    return
+                                final_txt = await self._compose_response(
+                                    txt,
+                                    imgs,
+                                    capture_extra=True,
+                                    has_extra_hint=need_extra,
+                                    has_svg=has_svg,
+                                    has_gen_img=has_gen_img,
+                                )
+                                final_status = "done"
+                                reply_len = len(final_txt or "")
+                                yield {"type": "done", "reply": final_txt or "(空回复)", "gemini_url": self._last_url}
+                                return
                 if last_text or last_imgs or last_has_svg or last_has_gen_img:
                     final_txt = await self._compose_response(
                         last_text,

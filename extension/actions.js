@@ -145,7 +145,7 @@ var PAGE_ACTIONS = (globalThis.PAGE_ACTIONS = {
         const im = genBox.querySelector("img");
         if (!im || !im.complete || (im.naturalWidth || 0) < 40) return true;
       }
-      for (const sp of lastMr.querySelectorAll('mat-progress-spinner, [role="progressbar"]')) {
+      for (const sp of lastMr.querySelectorAll('mat-progress-spinner, [role="progressbar"], [aria-busy="true"]')) {
         const sr = sp.getBoundingClientRect();
         if (sr.width > 0 && sr.height > 0) return true;
       }
@@ -1375,7 +1375,7 @@ var PAGE_ACTIONS = (globalThis.PAGE_ACTIONS = {
         if (part) parts.push(part);
       }
       txt = parts.join("\n\n");
-    } else {
+    } else if (!PAGE_ACTIONS.is_generating()) {
       txt = (await nodeToMd(root)).replace(/\n{3,}/g, "\n\n").trim();
       if (!txt && !hasSvgBlock && !hasGeneratedImg && imgs.length === 0) txt = stripFallbackText(root);
     }
