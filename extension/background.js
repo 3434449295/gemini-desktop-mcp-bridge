@@ -128,17 +128,8 @@ async function ensureTab(slot, targetUrl) {
     try {
       const tab = await chrome.tabs.get(currentId);
       if (tab && /^https:\/\/gemini\.google\.com\//i.test(tab.url || tab.pendingUrl || "")) {
-        let winId = tab.windowId;
-        try {
-          const win = await chrome.windows.get(winId, { populate: true });
-          if (win && Array.isArray(win.tabs) && win.tabs.length > 1) {
-            const moved = await createRelayWindow(slot, { tabId: tab.id });
-            if (moved.win && moved.win.id !== undefined) winId = moved.win.id;
-          } else if (win) {
-            slotWindows[slot] = win.id;
-          }
-        } catch (e) {}
-        await keepTabAwakeAndVisible(tab.id, winId);
+        slotWindows[slot] = tab.windowId;
+        await keepTabAwakeAndVisible(tab.id, tab.windowId);
         if (tab.status !== "complete") await waitTabComplete(tab.id, 15000);
         const fresh = await chrome.tabs.get(tab.id);
         return { tabId: fresh.id, url: fresh.url || "" };
@@ -149,65 +140,48 @@ async function ensureTab(slot, targetUrl) {
     }
   }
 
+  // Reuse an existing Gemini tab inside the current browser window instead of detaching/creating a new window.
   const existing = (await chrome.tabs.query({ url: "https://gemini.google.com/*" }))
     .filter((t) => !isTabClaimedByOther(t.id, slot));
 
-  // Prefer reusing an existing dedicated single-tab Gemini window (e.g. after extension reload).
-  const singleTabCandidates = [];
-  for (const t of existing) {
-    try {
-      const w = await chrome.windows.get(t.windowId, { populate: true });
-      if (w && Array.isArray(w.tabs) && w.tabs.length === 1) {
-        singleTabCandidates.push({ tab: t, win: w });
-      }
-    } catch (e) {}
-  }
-  const rect = getSlotWindowRect(slot);
-  singleTabCandidates.sort((a, b) => {
-    const aSec = (a.win.left || 0) >= 1900 ? 0 : 1;
-    const bSec = (b.win.left || 0) >= 1900 ? 0 : 1;
-    if (aSec !== bSec) return aSec - bSec;
-    return Math.abs((a.win.left || 0) - rect.left) - Math.abs((b.win.left || 0) - rect.left);
-  });
-  if (singleTabCandidates.length > 0 && (slot === "main" || slot === "sub")) {
-    const picked = singleTabCandidates[0];
-    slotTabs[slot] = picked.tab.id;
-    slotWindows[slot] = picked.win.id;
-    const tooNarrow = (picked.win.width || 0) < 1024;
-    const wrongMonitor = (picked.win.left || 0) < 1900 && rect.left >= 1900;
-    if (wrongMonitor || tooNarrow) {
-      await chrome.windows.update(picked.win.id, {
-        left: rect.left,
-        top: rect.top,
-        width: rect.width,
-        height: rect.height,
-        state: "normal",
-        focused: false,
-      }).catch(() => {});
-    }
-    await keepTabAwakeAndVisible(picked.tab.id, picked.win.id);
-    if (picked.tab.status !== "complete") await waitTabComplete(picked.tab.id, 15000);
-    const fresh = await chrome.tabs.get(picked.tab.id);
+  const candidate = existing.find((t) => /\/app(\/|$)/i.test(t.url || "")) || existing[0];
+  if (candidate && candidate.id !== undefined) {
+    slotTabs[slot] = candidate.id;
+    slotWindows[slot] = candidate.windowId;
+    await keepTabAwakeAndVisible(candidate.id, candidate.windowId);
+    if (candidate.status !== "complete") await waitTabComplete(candidate.id, 15000);
+    const fresh = await chrome.tabs.get(candidate.id);
     return { tabId: fresh.id, url: fresh.url || "" };
   }
 
-  if (slot === "main") {
-    const candidate = existing.find((t) => /\/app(\/|$)/i.test(t.url || "")) || existing[0];
-    if (candidate) {
-      const moved = await createRelayWindow(slot, { tabId: candidate.id });
-      const tabId = (moved.tab && moved.tab.id) || candidate.id;
-      slotTabs[slot] = tabId;
-      await keepTabAwakeAndVisible(tabId, moved.win ? moved.win.id : candidate.windowId);
-      if (candidate.status !== "complete") await waitTabComplete(tabId, 15000);
-      const fresh = await chrome.tabs.get(tabId);
-      return { tabId: fresh.id, url: fresh.url || "" };
+  // No Gemini tab yet: open one tab inside an existing Edge/Chrome window instead of spawning a new window.
+  let existingWin = null;
+  try {
+    const wins = await chrome.windows.getAll({ windowTypes: ["normal"] });
+    existingWin = wins.find((w) => w.focused) || wins[0] || null;
+  } catch (e) {}
+
+  if (existingWin && existingWin.id !== undefined) {
+    const createdTab = await chrome.tabs.create({
+      windowId: existingWin.id,
+      url: targetUrl || "https://gemini.google.com/app",
+      active: false,
+    });
+    if (!createdTab || createdTab.id === undefined) {
+      throw new Error("无法在现有浏览器窗口创建 Gemini 标签页");
     }
+    slotTabs[slot] = createdTab.id;
+    slotWindows[slot] = existingWin.id;
+    await keepTabAwakeAndVisible(createdTab.id, existingWin.id);
+    const ready = await waitTabComplete(createdTab.id, 20000);
+    return { tabId: ready.id, url: ready.url || "" };
   }
 
+  // Only create a new window if no browser window exists at all.
   const created = await createRelayWindow(slot, { url: targetUrl || "https://gemini.google.com/app" });
   const createdTab = created.tab;
   if (!createdTab || createdTab.id === undefined) {
-    throw new Error("无法创建 Gemini 独立窗口");
+    throw new Error("无法创建 Gemini 窗口");
   }
   slotTabs[slot] = createdTab.id;
   await keepTabAwakeAndVisible(createdTab.id, created.win ? created.win.id : null);
