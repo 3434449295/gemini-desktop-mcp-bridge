@@ -24,7 +24,7 @@
 | **自动 / 手动换新对话续命 + 防失忆** | 单条对话工具调用额度耗尽（或发送 `/newchat`、`换新对话：...`）时，自动携带「原始目标 + 累计进展 `rolling_summary` + 最近历史摘要 + `@<连接器名>`」开新对话续跑；连续换多次也不丢早期决策，发送前失败自动回滚不丢原会话 | `--auto-rollover`、`--rollover-budget` |
 | **Markdown 长期记忆读写闭环** | 配合 Gemini「給 Gemini 的說明」与服务端 `--memory-file` / `--memory-write-file`，新对话自动读取规则/记忆 `.md`，并在获得新决策、偏好或踩坑结论时自动追加写回记忆 `.md` | `--memory-file`、`--memory-write-file` |
 | **一键启动、配置化与健康检查** | 支持单个 JSON 文件统一管理目录、记忆文件与上游 MCP，提供 `/healthz` 自检接口与 PowerShell 一键启动脚本 | [mcp-config.example.json](mcp-config.example.json)、[start_mcp.ps1](start_mcp.ps1)、`/healthz` |
-| **后台稳健交互（网页版 + 桌面版）** | 网页版经扩展自动保活标签页、支持后台窗口与确认横幅自动放行；桌面版备用模式支持窗口被覆盖/最小化与非 `/app` 子页恢复（注意桌面版每 4 小时切焦会触发一次官方无缓存重载黑屏） | [extension/](extension/)、[gemini_web.py](gemini_web.py)、[gemini_desktop.ps1](gemini_desktop.ps1) |
+| **后台稳健交互（网页版 + 桌面版）** | 网页版全程复用**同一个 Edge/Chrome 窗口**内的 Gemini 标签页切换对话（绝不乱弹新浏览器窗口，支持扩展 `close_slot` 并发按需开页与空闲回收），修复长思考中途截断与占位短文误判并支持确认横幅自动放行；桌面版备用模式支持覆盖/最小化与非 `/app` 恢复（注意桌面版每 4 小时切焦会触发官方无缓存重载黑屏） | [extension/](extension/)、[gemini_web.py](gemini_web.py)、[gemini_desktop.ps1](gemini_desktop.ps1) |
 | **本地 stdio 人工逐步审批模式** | 不使用公网连接器时，也可直接连接本机 stdio MCP，由终端逐次展示参数与结果、输入 `yes` 后才执行与回传 | `bridge.py --allow <工具> --server <命令>` |
 
 ## 快速开始（默认网页版 / 备用桌面版）
