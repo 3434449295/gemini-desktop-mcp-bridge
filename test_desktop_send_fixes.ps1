@@ -184,15 +184,16 @@ function idleEditor{$true}
 function urlNow{'https://gemini.google.com/app/testmcp'}
 function answerText($items,$capture){$script:mockReply}
 function elements($n){if($n.Current.ClassName -eq 'query'){$script:mockQLabel}else{$script:mockItems}}
-$script:allowClicks=0;$script:emitted=@()
+$script:allowClicks=0;$script:clickedNames=@();$script:emitted=@()
 function press($btn){
-    if($btn.Current.Name -ne '允許'){throw "unexpected press $($btn.Current.Name)"}
+    if($btn.Current.Name -notin '允許','一律允許'){throw "unexpected press $($btn.Current.Name)"}
     $script:allowClicks++
+    $script:clickedNames+=@($btn.Current.Name)
 }
 function emit($kind,$text,$count){$script:emitted+=@("${kind}:${text}:${count}")}
 function pollOriginal {
     $script:step++
-    if($step -gt 8){throw 'loop limit'}
+    if($step -gt 10){throw 'loop limit'}
     if($step -eq 1){
         $script:queryCount=$script:answerCount=4
         $script:mockQLabel=node '@demo 列出桌面' 'Text' 'screen-reader-user-query-label'
@@ -204,9 +205,21 @@ function pollOriginal {
             (node '允許' 'Button' 'mdc-button'),
             (node '答得好' 'Button' 'mdc-icon-button')
         )
-    }else{
+    }elseif($step -eq 2){
         $script:queryCount=$script:answerCount=5
         $script:mockQLabel=node '允許' 'Text' 'screen-reader-user-query-label'
+        $script:mockReply='Allow Gemini to use run pwsh?'
+        $script:mockItems=@(
+            (node '' 'Group' 'gem-banner-container'),
+            (node 'demo' 'Text' 'header-text'),
+            (node '不允許' 'Button' 'mdc-button'),
+            (node '允許一次' 'Button' 'mdc-button'),
+            (node '一律允許' 'Button' 'mdc-button'),
+            (node '答得好' 'Button' 'mdc-icon-button')
+        )
+    }else{
+        $script:queryCount=$script:answerCount=6
+        $script:mockQLabel=node '一律允許' 'Text' 'screen-reader-user-query-label'
         $script:mockReply='Desktop files: a.txt'
         $script:mockItems=@(
             (node '' 'Group' 'markdown main'),
@@ -215,13 +228,13 @@ function pollOriginal {
     }
     return $true
 }
-$r=[pscustomobject]@{url='https://gemini.google.com/app/testmcp';prompt='@demo 列出桌面';toolMarker='';autoAllowConnector='demo';snapshotProgress=$true;watchPreview=$false;pinned=$true;paths=@()}
+$r=[pscustomobject]@{url='https://gemini.google.com/app/testmcp';prompt='@demo 列出桌面';toolMarker='';autoAllowConnector='@demo';snapshotProgress=$true;watchPreview=$false;pinned=$true;paths=@()}
 $flat=$false;$before=3;$target=$priorUrl=$r.url;$turnLog=$null;$blankValue='p'
 $queries=@((node 'q' 'Group' 'query'));$answers=@((node 'a' 'Group' 'answer'))
 $step=0;$stages=@()
 . $postLoop
-if($allowClicks -ne 1 -or $stages -notcontains 'mcp_allow' -or ($emitted -join '|') -notmatch 'snapshot:Desktop files: a\.txt:\|done:https://gemini\.google\.com/app/testmcp:5'){
-    throw "mcp auto-allow failed: clicks=$allowClicks stages=$stages emitted=$($emitted -join '|')"
+if($allowClicks -ne 2 -or ($clickedNames -join ',') -cne '允許,一律允許' -or ($emitted -join '|') -notmatch 'snapshot:Desktop files: a\.txt:\|done:https://gemini\.google\.com/app/testmcp:6'){
+    throw "mcp auto-allow failed: clicks=$allowClicks names=$($clickedNames -join ',') stages=$stages emitted=$($emitted -join '|')"
 }
-'PASS mcpAutoAllow : clicked Allow once and delivered real turn-5 reply'
+'PASS mcpAutoAllow : clicked 允許 then 一律允許 for custom @demo and delivered real turn-6 reply'
 'OK all send-fix regression checks passed'

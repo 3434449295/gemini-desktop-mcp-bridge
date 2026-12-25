@@ -1,0 +1,30 @@
+{
+  "host": "127.0.0.1",
+  "port": 18089,
+  "roots": [
+    "C:\\path\\to\\your\\workspace"
+  ],
+  "enable_write": false,
+  "enable_pwsh": false,
+  "memory_files": [
+    "C:\\path\\to\\your\\workspace\\AGENTS.md",
+    "C:\\path\\to\\your\\workspace\\memories.md"
+  ],
+  "memory_write_file": "C:\\path\\to\\your\\workspace\\memories.md",
+  "upstreams": {
+    "playwright": {
+      "prefix": "pw",
+      "command": "npx.cmd",
+      "args": ["-y", "@playwright/mcp@latest"],
+      "disabled": true,
+      "call_timeout": 90
+    },
+    "demo": {
+      "prefix": "demo",
+      "command": "python",
+      "args": ["demo_server.py"],
+      "disabled": true,
+      "call_timeout": 30
+    }
+  }
+}

@@ -1417,12 +1417,16 @@ try {
         reportPreview $items $reply
         $mcpBanner=$items | Where-Object {$_.Current.ClassName -match '\bgem-banner-container\b'} | Select-Object -First 1
         if($mcpBanner){
-            $mcpAllow=$items | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.IsEnabled -and $_.Current.Name -match '^(允許|允许|Allow)$'} | Select-Object -First 1
-            $mcpDeny=$items | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.IsEnabled -and $_.Current.Name -match '^(拒絕|拒绝|Decline|Deny)$'} | Select-Object -First 1
+            $mcpAllow=$items | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.IsEnabled -and $_.Current.Name -match '^(一律允許|一律允许|Always allow)$'} | Select-Object -First 1
+            if(!$mcpAllow){
+                $mcpAllow=$items | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.IsEnabled -and $_.Current.Name -match '^(允許|允许|允許一次|允许一次|Allow|Allow once)$'} | Select-Object -First 1
+            }
+            $mcpDeny=$items | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.IsEnabled -and $_.Current.Name -match '^(拒絕|拒绝|不允許|不允许|Decline|Deny|Don''t allow)$'} | Select-Object -First 1
             if($mcpAllow -and $mcpDeny){
                 $mcpHdr=$items | Where-Object {$_.Current.ClassName -match '\bheader-text\b'} | Select-Object -First 1
                 $mcpName=if($mcpHdr){$mcpHdr.Current.Name.Trim()}else{''}
-                if($r.autoAllowConnector -and $mcpName -ceq $r.autoAllowConnector -and $mcpAllows -lt 8 -and $acknowledged -and (urlNow) -ceq $lockedUrl){
+                $autoAllowName=if($r.PSObject.Properties['autoAllowConnector']){"$($r.autoAllowConnector)".Trim().TrimStart('@').Trim()}else{''}
+                if($autoAllowName -and $mcpName -ceq $autoAllowName -and $mcpAllows -lt 600 -and $acknowledged -and (urlNow) -ceq $lockedUrl){
                     $mcpAllows++
                     $allowText=$mcpAllow.Current.Name
                     $r.prompt=$allowText
@@ -1431,9 +1435,11 @@ try {
                     $previousReplyIds=@(byClass '^markdown ' | ForEach-Object {$_.GetRuntimeId() -join ':'})
                     $last='';$lastProgressText='';$readyReply=$null;$publish=@{};$lastChange=[DateTime]::UtcNow
                     $boundReported=$false;$acknowledged=$false;$strictReadback=$false;$reloaded=$false;$emptySince=$null
+                    $finishedAt=$null;$endedSince=$null;$lostSince=$null;$reveals=0
                     $turnLog=beginTurnLog (Join-Path $appRoot 'logs\gemini.log')
                     press $mcpAllow
                     traceDelivery mcp_allow
+                    if($r.watchPreview){emit preview}
                     reportStage receiving
                     continue
                 }

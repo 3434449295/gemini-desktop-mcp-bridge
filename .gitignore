@@ -6,5 +6,6 @@ __pycache__/
 .*key*
 *.local.*
 *.json
+!mcp-config.example.json
 *.pem
 *.db*

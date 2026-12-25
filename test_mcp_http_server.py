@@ -2,6 +2,7 @@
 import base64
 import hashlib
 import json
+import sys
 import tempfile
 import unittest
 import urllib.parse
@@ -10,6 +11,7 @@ from unittest.mock import patch
 
 import mcp_http_server as srv
 import mcp_local_tools as tools
+import mcp_proxy
 
 
 async def _call_asgi(app, method, path, *, body=b"", headers=None, host="example.test:8444"):
@@ -93,7 +95,7 @@ class McpHttpServerTests(unittest.IsolatedAsyncioTestCase):
             body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode(),
         )
         names = [t["name"] for t in json.loads(body)["result"]["tools"]]
-        self.assertEqual(names, ["list_dir", "glob_files", "grep_text", "read_file"])
+        self.assertEqual(names, ["batch_calls", "list_dir", "glob_files", "grep_text", "read_file"])
 
         # Calling disabled write_file is denied.
         st, _, body = await _call_asgi(
@@ -177,6 +179,81 @@ class McpHttpServerTests(unittest.IsolatedAsyncioTestCase):
         res = json.loads(body)["result"]
         self.assertFalse(res["isError"])
         self.assertIn("PWSH_OK", res["content"][0]["text"])
+
+    async def test_batch_calls_stdio_proxy_memory_instructions_and_healthz(self):
+        policy = tools.ToolPolicy(roots=(self.work,), enable_write=True, enable_pwsh=False)
+        demo_script = str(Path(__file__).with_name("demo_server.py"))
+        pool = mcp_proxy.McpProxyPool(upstreams_dict={
+            "demo": {"prefix": "demo", "command": sys.executable, "args": [demo_script], "call_timeout": 30},
+        })
+        mem_rules = str(self.work / "AGENTS.md")
+        mem_file = str(self.work / "memories.md")
+        app = srv.create_app(
+            policy=policy,
+            store=self.store,
+            oauth_advertise=False,
+            proxy_pool=pool,
+            memory_files=[mem_rules, mem_file],
+            memory_write_file=mem_file,
+        )
+        try:
+            st, _, body = await _call_asgi(app, "GET", "/healthz")
+            self.assertEqual(st, 200)
+            hz = json.loads(body)
+            self.assertTrue(hz["ok"])
+            self.assertEqual(hz["upstreams"], ["demo"])
+            self.assertEqual(hz["memory_files_configured"], 2)
+            self.assertTrue(hz["memory_write_configured"])
+
+            sp = f"/mcp-s/{self.store.path_secret}"
+            st, _, body = await _call_asgi(
+                app, "POST", sp,
+                body=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}}).encode(),
+            )
+            instr = json.loads(body)["result"]["instructions"]
+            self.assertIn("AGENTS.md", instr)
+            self.assertIn("MEMORY WRITE-BACK", instr)
+            self.assertIn("batch_calls", instr)
+
+            st, _, body = await _call_asgi(
+                app, "POST", sp,
+                body=json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}).encode(),
+            )
+            names = [t["name"] for t in json.loads(body)["result"]["tools"]]
+            self.assertEqual(names[0], "batch_calls")
+            self.assertIn("demo__multiply", names)
+
+            st, _, body = await _call_asgi(
+                app, "POST", sp,
+                body=json.dumps({
+                    "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                    "params": {
+                        "name": "batch_calls",
+                        "arguments": {
+                            "calls": [
+                                {"name": "read_file", "arguments": {"path": str(self.work / "sample.py")}},
+                                {"name": "demo__multiply", "arguments": {"a": 6, "b": 7}},
+                            ]
+                        },
+                    },
+                }).encode(),
+            )
+            res = json.loads(body)["result"]
+            self.assertFalse(res["isError"])
+            combined = "\n".join(c["text"] for c in res["content"] if c["type"] == "text")
+            self.assertIn("needle = 99", combined)
+            self.assertIn("42", combined)
+
+            st, _, body = await _call_asgi(
+                app, "POST", sp,
+                body=json.dumps({
+                    "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                    "params": {"name": "batch_calls", "arguments": {"calls": [{"name": "batch_calls", "arguments": {}}]}},
+                }).encode(),
+            )
+            self.assertTrue(json.loads(body)["result"]["isError"])
+        finally:
+            await pool.close_all()
 
 
 if __name__ == "__main__":

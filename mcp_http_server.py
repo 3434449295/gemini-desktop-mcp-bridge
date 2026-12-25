@@ -20,6 +20,7 @@ import secrets
 import time
 import urllib.parse
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
@@ -30,12 +31,46 @@ from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Re
 from starlette.routing import Route
 
 import mcp_local_tools as mcp_tools
+import mcp_proxy
 
 SUPPORTED_PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 ACCESS_TOKEN_TTL = 24 * 3600
 REFRESH_TOKEN_TTL = 90 * 24 * 3600
 AUTH_CODE_TTL = 180
 MAX_DYNAMIC_CLIENTS = 20
+MAX_BATCH_CALLS = 20
+MAX_BATCH_TEXT_BYTES = 64 * 1024
+
+BATCH_TOOL_SPEC: dict[str, Any] = {
+    "name": "batch_calls",
+    "description": (
+        "Execute up to 20 tool calls sequentially in ONE MCP invocation to multiply Gemini's "
+        "per-conversation tool-call budget. Supports mixing local tools and proxied stdio MCP tools."
+    ),
+    "inputSchema": {
+        "type": "object",
+        "properties": {
+            "calls": {
+                "type": "array",
+                "description": "Ordered list of {name, arguments} tool calls (max 20).",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "name": {"type": "string", "description": "Tool name (cannot be batch_calls)."},
+                        "arguments": {"type": "object", "description": "Tool arguments object."},
+                    },
+                    "required": ["name"],
+                },
+            },
+            "stop_on_error": {
+                "type": "boolean",
+                "description": "Stop executing remaining calls on first error (default false).",
+            },
+        },
+        "required": ["calls"],
+    },
+    "annotations": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+}
 
 
 def default_state_file() -> Path:
@@ -277,9 +312,59 @@ def _rpc_error(req_id: Any, code: int, message: str) -> dict[str, Any]:
     return {"jsonrpc": "2.0", "id": req_id, "error": {"code": code, "message": message}}
 
 
-def create_app(*, policy: mcp_tools.ToolPolicy, store: AuthStore, oauth_advertise: bool = False) -> Starlette:
+def _build_instructions(
+    local_specs: list[dict[str, Any]],
+    proxy_pool: mcp_proxy.McpProxyPool | None,
+    memory_files: list[str],
+    memory_write_file: str,
+    enable_write: bool,
+) -> str:
+    local_names = ", ".join(t["name"] for t in local_specs)
+    parts = [
+        f"Local workspace MCP gateway: batch_calls (bundle up to {MAX_BATCH_CALLS} calls in ONE turn), {local_names}.",
+    ]
+    if proxy_pool and proxy_pool.upstreams:
+        prefixes = ", ".join(f"{p}__*" for p in sorted(proxy_pool.upstreams.keys()))
+        parts.append(f"Aggregated stdio MCP upstreams: {prefixes}.")
+    parts.append(
+        "IMPORTANT: Gemini limits tool calls per conversation. Whenever you need multiple reads, searches, edits, "
+        "or commands, ALWAYS bundle them into ONE batch_calls invocation (or ONE run_pwsh script when enabled) "
+        "instead of calling tools one by one."
+    )
+    if memory_files:
+        joined = ", ".join(memory_files)
+        parts.append(
+            f"MEMORY READ: On the first tool call of a new conversation, read these project rules/memory Markdown files "
+            f"together in ONE batch_calls call: {joined}."
+        )
+    if memory_write_file and enable_write:
+        parts.append(
+            f"MEMORY WRITE-BACK: When the user states a durable preference, makes an architectural decision, "
+            f"or you discover a reusable lesson/fix, append a concise dated entry to {memory_write_file} using edit_file "
+            f"(never store secrets or one-off chatter)."
+        )
+    elif memory_files and enable_write:
+        parts.append(
+            "MEMORY WRITE-BACK: When you learn durable decisions, user preferences, or hard-won lessons, "
+            "append a concise dated entry back to the memory Markdown file using edit_file."
+        )
+    return " ".join(parts)
+
+
+def create_app(
+    *,
+    policy: mcp_tools.ToolPolicy,
+    store: AuthStore,
+    oauth_advertise: bool = False,
+    proxy_pool: mcp_proxy.McpProxyPool | None = None,
+    memory_files: list[str] | None = None,
+    memory_write_file: str = "",
+) -> Starlette:
     specs = mcp_tools.tool_specs(policy)
-    tool_names = ", ".join(t["name"] for t in specs)
+    mem_files = [str(m).strip() for m in (memory_files or []) if str(m).strip()]
+    mem_write = str(memory_write_file or "").strip()
+    tool_names = ", ".join([BATCH_TOOL_SPEC["name"]] + [t["name"] for t in specs])
+    instructions = _build_instructions(specs, proxy_pool, mem_files, mem_write, policy.enable_write)
 
     def _extract_client_auth(request: Request, form_data: dict[str, str]) -> tuple[str, str]:
         auth = request.headers.get("authorization") or ""
@@ -300,7 +385,74 @@ def create_app(*, policy: mcp_tools.ToolPolicy, store: AuthStore, oauth_advertis
         }
         return JSONResponse({"error": "unauthorized"}, status_code=401, headers=headers)
 
-    def _handle_rpc(msg: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
+    async def _dispatch_single_tool(name: str, arguments: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+        if proxy_pool and proxy_pool.owns_tool(name):
+            return await proxy_pool.call_tool(name, arguments)
+        text, is_error = await asyncio.to_thread(mcp_tools.call_tool, name, arguments, policy)
+        return [{"type": "text", "text": text}], is_error
+
+    async def _run_batch_calls(arguments: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+        calls = arguments.get("calls")
+        if not isinstance(calls, list) or not calls:
+            return [{"type": "text", "text": "batch_calls requires a non-empty 'calls' array"}], True
+        if len(calls) > MAX_BATCH_CALLS:
+            return [{"type": "text", "text": f"batch_calls allows at most {MAX_BATCH_CALLS} calls (got {len(calls)})"}], True
+        stop_on_error = bool(arguments.get("stop_on_error", False))
+
+        out_blocks: list[dict[str, Any]] = []
+        used_text_bytes = 0
+        errors = 0
+        total = len(calls)
+
+        for idx, item in enumerate(calls, 1):
+            if not isinstance(item, dict):
+                errors += 1
+                out_blocks.append({"type": "text", "text": f"=== [{idx}/{total}] invalid call item ==="})
+                if stop_on_error:
+                    break
+                continue
+            sub_name = str(item.get("name") or "").strip()
+            sub_args = item.get("arguments")
+            if not isinstance(sub_args, dict):
+                sub_args = {}
+            if not sub_name or sub_name == "batch_calls":
+                errors += 1
+                out_blocks.append({"type": "text", "text": f"=== [{idx}/{total}] disallowed tool: {sub_name!r} ==="})
+                if stop_on_error:
+                    break
+                continue
+
+            sub_blocks, sub_err = await _dispatch_single_tool(sub_name, sub_args)
+            if sub_err:
+                errors += 1
+            header = f"=== [{idx}/{total}] {sub_name} ({'ERROR' if sub_err else 'OK'}) ===\n"
+            text_parts: list[str] = []
+            img_blocks: list[dict[str, Any]] = []
+            for blk in sub_blocks:
+                if isinstance(blk, dict) and blk.get("type") == "text":
+                    text_parts.append(str(blk.get("text") or ""))
+                elif isinstance(blk, dict):
+                    img_blocks.append(blk)
+            chunk = header + ("\n".join(text_parts) if text_parts else "(non-text result)")
+            raw = chunk.encode("utf-8", errors="replace")
+            if used_text_bytes + len(raw) > MAX_BATCH_TEXT_BYTES:
+                remain = max(0, MAX_BATCH_TEXT_BYTES - used_text_bytes)
+                if remain > 128:
+                    clipped = raw[:remain].decode("utf-8", errors="ignore") + "\n... [batch output truncated]"
+                    out_blocks.append({"type": "text", "text": clipped})
+                    used_text_bytes = MAX_BATCH_TEXT_BYTES
+                else:
+                    out_blocks.append({"type": "text", "text": f"=== [{idx}/{total}] {sub_name}: [truncated due to 64KB batch limit] ==="})
+            else:
+                out_blocks.append({"type": "text", "text": chunk})
+                used_text_bytes += len(raw)
+            out_blocks.extend(img_blocks)
+            if sub_err and stop_on_error:
+                break
+
+        return out_blocks, (errors == total or (stop_on_error and errors > 0))
+
+    async def _handle_rpc(msg: dict[str, Any]) -> tuple[dict[str, Any] | None, str | None]:
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
             return _rpc_error(msg.get("id") if isinstance(msg, dict) else None, -32600, "Invalid Request"), None
         method = msg["method"]
@@ -319,19 +471,24 @@ def create_app(*, policy: mcp_tools.ToolPolicy, store: AuthStore, oauth_advertis
                 "result": {
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": False}},
-                    "serverInfo": {"name": "local-workspace-mcp", "version": "1.0.0"},
-                    "instructions": f"Local workspace MCP tools available: {tool_names}.",
+                    "serverInfo": {"name": "local-workspace-mcp", "version": "1.2.0"},
+                    "instructions": instructions,
                 },
             }, sid
         if method == "ping":
             return {"jsonrpc": "2.0", "id": req_id, "result": {}}, None
         if method == "tools/list":
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": specs}}, None
+            proxied = await proxy_pool.list_tools() if proxy_pool else []
+            all_tools = [BATCH_TOOL_SPEC] + list(specs) + proxied
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"tools": all_tools}}, None
         if method == "tools/call":
             name = str(params.get("name") or "")
             arguments = params.get("arguments") if isinstance(params.get("arguments"), dict) else {}
-            text, is_error = mcp_tools.call_tool(name, arguments, policy)
-            return {"jsonrpc": "2.0", "id": req_id, "result": {"content": [{"type": "text", "text": text}], "isError": is_error}}, None
+            if name == "batch_calls":
+                content, is_error = await _run_batch_calls(arguments)
+                return {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": is_error}}, None
+            content, is_error = await _dispatch_single_tool(name, arguments)
+            return {"jsonrpc": "2.0", "id": req_id, "result": {"content": content, "isError": is_error}}, None
         if method == "resources/list":
             return {"jsonrpc": "2.0", "id": req_id, "result": {"resources": []}}, None
         if method == "prompts/list":
@@ -357,7 +514,7 @@ def create_app(*, policy: mcp_tools.ToolPolicy, store: AuthStore, oauth_advertis
         if isinstance(payload, list):
             responses, new_sid = [], None
             for item in payload:
-                resp, sid = _handle_rpc(item)
+                resp, sid = await _handle_rpc(item)
                 if sid:
                     new_sid = sid
                 if resp is not None:
@@ -365,7 +522,7 @@ def create_app(*, policy: mcp_tools.ToolPolicy, store: AuthStore, oauth_advertis
             if new_sid or incoming_sid:
                 headers["Mcp-Session-Id"] = new_sid or incoming_sid
             return Response(status_code=202, headers=headers) if not responses else _encode(responses)
-        resp, new_sid = _handle_rpc(payload)
+        resp, new_sid = await _handle_rpc(payload)
         if new_sid or incoming_sid:
             headers["Mcp-Session-Id"] = new_sid or incoming_sid
         return Response(status_code=202, headers=headers) if resp is None else _encode(resp)
@@ -538,43 +695,113 @@ def create_app(*, policy: mcp_tools.ToolPolicy, store: AuthStore, oauth_advertis
             return Response(status_code=204, headers=_cors_headers(request))
         return await _handle_mcp_post(request)
 
-    return Starlette(routes=[
-        Route("/.well-known/oauth-protected-resource", well_known_prm, methods=["GET"]),
-        Route("/.well-known/oauth-protected-resource/{subpath:path}", well_known_prm, methods=["GET"]),
-        Route("/.well-known/oauth-authorization-server", well_known_as, methods=["GET"]),
-        Route("/.well-known/openid-configuration", well_known_as, methods=["GET"]),
-        Route("/mcp-oauth/register", oauth_register, methods=["POST", "OPTIONS"]),
-        Route("/mcp-oauth/authorize", oauth_authorize, methods=["GET", "POST"]),
-        Route("/mcp-oauth/token", oauth_token, methods=["POST", "OPTIONS"]),
-        Route("/mcp", mcp_bearer_endpoint, methods=["HEAD", "GET", "POST", "DELETE", "OPTIONS"]),
-        Route("/mcp-s/{token}", mcp_secret_endpoint, methods=["HEAD", "GET", "POST", "DELETE", "OPTIONS"]),
-    ])
+    async def healthz(request: Request) -> Response:
+        return JSONResponse({
+            "ok": True,
+            "server": "local-workspace-mcp",
+            "version": "1.2.0",
+            "local_tools": len(specs) + 1,
+            "upstreams": sorted(proxy_pool.upstreams.keys()) if proxy_pool else [],
+            "memory_files_configured": len(mem_files),
+            "memory_write_configured": bool(mem_write and policy.enable_write),
+            "protocols": list(SUPPORTED_PROTOCOLS),
+        }, headers=_cors_headers(request))
+
+    @asynccontextmanager
+    async def lifespan(_app: Starlette):
+        yield
+        if proxy_pool:
+            await proxy_pool.close_all()
+
+    return Starlette(
+        routes=[
+            Route("/healthz", healthz, methods=["GET"]),
+            Route("/.well-known/oauth-protected-resource", well_known_prm, methods=["GET"]),
+            Route("/.well-known/oauth-protected-resource/{subpath:path}", well_known_prm, methods=["GET"]),
+            Route("/.well-known/oauth-authorization-server", well_known_as, methods=["GET"]),
+            Route("/.well-known/openid-configuration", well_known_as, methods=["GET"]),
+            Route("/mcp-oauth/register", oauth_register, methods=["POST", "OPTIONS"]),
+            Route("/mcp-oauth/authorize", oauth_authorize, methods=["GET", "POST"]),
+            Route("/mcp-oauth/token", oauth_token, methods=["POST", "OPTIONS"]),
+            Route("/mcp", mcp_bearer_endpoint, methods=["HEAD", "GET", "POST", "DELETE", "OPTIONS"]),
+            Route("/mcp-s/{token}", mcp_secret_endpoint, methods=["HEAD", "GET", "POST", "DELETE", "OPTIONS"]),
+        ],
+        lifespan=lifespan,
+    )
+
+
+def _load_config_file(path: Path) -> dict[str, Any]:
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(raw, dict):
+        raise ValueError("Config file must be a JSON object")
+    return raw
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=18089)
+    parser.add_argument("--config", default="", help="Optional JSON config file (see mcp-config.example.json)")
+    parser.add_argument("--host", default="")
+    parser.add_argument("--port", type=int, default=0)
     parser.add_argument("--root", action="append", help="Allowed local directory root (repeatable; default: cwd)")
     parser.add_argument("--enable-write", action="store_true", help="Enable write_file and edit_file inside allowed roots")
     parser.add_argument("--enable-pwsh", action="store_true", help="Enable run_pwsh inside allowed roots")
+    parser.add_argument("--upstreams", default="", help="Optional JSON file defining stdio MCP upstreams to aggregate")
+    parser.add_argument("--memory-file", action="append", help="Markdown rules/memory file Gemini should read on first call (repeatable)")
+    parser.add_argument("--memory-write-file", default="", help="Markdown memory file Gemini may append durable notes to (requires --enable-write)")
+    parser.add_argument("--public-url", default="", help="Optional public HTTPS origin (e.g. https://mcp.example.com) to print ready-to-paste URL")
     parser.add_argument("--oauth", action="store_true", help="Advertise OAuth 2.1 metadata on /.well-known/* (requires trusted HTTPS domain)")
-    parser.add_argument("--state-file", default=str(default_state_file()), help="Path to OAuth/secret state JSON")
+    parser.add_argument("--state-file", default="", help="Path to OAuth/secret state JSON")
     args = parser.parse_args()
 
-    roots = mcp_tools.normalize_roots([Path(r) for r in args.root] if args.root else [Path.cwd()])
-    policy = mcp_tools.ToolPolicy(roots=roots, enable_write=args.enable_write, enable_pwsh=args.enable_pwsh)
-    store = AuthStore(Path(args.state_file))
-    app = create_app(policy=policy, store=store, oauth_advertise=args.oauth)
+    cfg = _load_config_file(Path(args.config)) if args.config else {}
+    host = args.host or str(cfg.get("host") or "127.0.0.1")
+    port = args.port or int(cfg.get("port") or 18089)
+    raw_roots = args.root or cfg.get("roots") or [str(Path.cwd())]
+    roots = mcp_tools.normalize_roots([Path(r) for r in raw_roots])
+    enable_write = bool(args.enable_write or cfg.get("enable_write", False))
+    enable_pwsh = bool(args.enable_pwsh or cfg.get("enable_pwsh", False))
+    oauth = bool(args.oauth or cfg.get("oauth", False))
+    state_file = Path(args.state_file or cfg.get("state_file") or default_state_file())
+    memory_files = list(args.memory_file or cfg.get("memory_files") or [])
+    memory_write_file = args.memory_write_file or str(cfg.get("memory_write_file") or "")
+    public_url = (args.public_url or str(cfg.get("public_url") or "")).rstrip("/")
 
+    proxy_pool: mcp_proxy.McpProxyPool | None = None
+    if args.upstreams:
+        proxy_pool = mcp_proxy.McpProxyPool(Path(args.upstreams))
+    elif isinstance(cfg.get("upstreams"), dict):
+        proxy_pool = mcp_proxy.McpProxyPool(upstreams_dict=cfg["upstreams"])
+
+    policy = mcp_tools.ToolPolicy(roots=roots, enable_write=enable_write, enable_pwsh=enable_pwsh)
+    store = AuthStore(state_file)
+    app = create_app(
+        policy=policy,
+        store=store,
+        oauth_advertise=oauth,
+        proxy_pool=proxy_pool,
+        memory_files=memory_files,
+        memory_write_file=memory_write_file,
+    )
+
+    local_tool_names = [BATCH_TOOL_SPEC["name"]] + [t["name"] for t in mcp_tools.tool_specs(policy)]
     print(f"Allowed roots: {', '.join(str(r) for r in roots)}", flush=True)
-    print(f"Tools: {', '.join(t['name'] for t in mcp_tools.tool_specs(policy))}", flush=True)
-    print(f"Secret-path MCP route: /mcp-s/{store.path_secret}", flush=True)
-    if args.oauth:
+    print(f"Local tools ({len(local_tool_names)}): {', '.join(local_tool_names)}", flush=True)
+    if proxy_pool and proxy_pool.upstreams:
+        print(f"Stdio upstreams ({len(proxy_pool.upstreams)}): {', '.join(sorted(proxy_pool.upstreams.keys()))}", flush=True)
+    if memory_files:
+        print(f"Memory read files: {', '.join(memory_files)}", flush=True)
+    if memory_write_file:
+        print(f"Memory write-back file: {memory_write_file} (write enabled={enable_write})", flush=True)
+    secret_route = f"/mcp-s/{store.path_secret}"
+    print(f"Secret-path MCP route: {secret_route}", flush=True)
+    if public_url:
+        print(f"Ready-to-paste Gemini MCP URL: {public_url}{secret_route}", flush=True)
+    print(f"Health endpoint: http://{host}:{port}/healthz", flush=True)
+    if oauth:
         print(f"OAuth Client ID: {store.static_client_id}", flush=True)
         print(f"OAuth Approval Code: {store.approval_code}", flush=True)
-    print(f"Put a trusted public HTTPS reverse proxy in front of http://{args.host}:{args.port} for Gemini Custom Apps.", flush=True)
-    uvicorn.run(app, host=args.host, port=args.port, proxy_headers=False)
+    print(f"Put a trusted public HTTPS reverse proxy in front of http://{host}:{port} for Gemini Custom Apps.", flush=True)
+    uvicorn.run(app, host=host, port=port, proxy_headers=False)
 
 
 if __name__ == "__main__":

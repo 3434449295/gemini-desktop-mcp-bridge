@@ -1,5 +1,6 @@
 """Offline: real stdio MCP subprocess, scripted Gemini turns."""
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -9,6 +10,7 @@ from mcp.client.stdio import stdio_client
 
 from bridge import chat, verbatim_chat
 from dsh_gemini_protocol import ToolProtocol
+from sessions import Pin
 
 CALL = ' {"name":"multiply","arguments":{"a":17,"b":23}}'
 
@@ -91,3 +93,71 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
         ans = await verbatim_chat("@l list desktop", ask=ask, auto_allow_connector="l")
         self.assertEqual(ans, "raw reply")
         self.assertEqual(seen, [("@l list desktop", "", "", "l")])
+
+    async def test_custom_connector_auto_rollover_and_anti_amnesia_summary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pin = Pin(root, "work", create=True)
+            pin.reserve()
+            pin.save("https://gemini.google.com/app/chat1", 2)
+            pin.record_turn("@mypc refactor auth module", "Decision: keep JWT stateless and add refresh rotation.")
+
+            calls = []
+            seq = 1
+
+            async def ask(prompt, marker, url, model, effort, *, pin=None, auto_allow_connector=""):
+                nonlocal seq
+                calls.append((prompt, url, auto_allow_connector))
+                if url == "https://gemini.google.com/app/chat1":
+                    return "当前对话的工具调用次数已达上限（剩余 0 次），无法继续调用工具。", url
+                seq += 1
+                new_url = f"https://gemini.google.com/app/chat{seq}"
+                if pin:
+                    pin.reserve()
+                    pin.save(new_url, 1)
+                return f"Continued cleanly in {new_url}", new_url
+
+            # First rollover triggered automatically by quota exhaustion.
+            ans1 = await verbatim_chat(
+                "Finish middleware tests",
+                ask=ask,
+                pin=pin,
+                connector="mypc",
+                auto_allow_connector="@mypc",
+                auto_rollover=True,
+            )
+            self.assertIn("chat2", ans1)
+            self.assertEqual(calls[0][1], "https://gemini.google.com/app/chat1")
+            self.assertEqual(calls[0][2], "mypc")
+            self.assertEqual(calls[1][1], "")
+            self.assertTrue(calls[1][0].startswith("@mypc "))
+            self.assertIn("keep JWT stateless", calls[1][0])
+            self.assertIn("memory Markdown file", calls[1][0])
+            self.assertEqual(pin.rollover_count, 1)
+            self.assertTrue(pin.rolling_summary)
+
+            # Second rollover via manual /newchat carries cumulative rolling_summary (anti-amnesia).
+            calls.clear()
+            ans2 = await verbatim_chat(
+                "/newchat Run final verification",
+                ask=ask,
+                pin=pin,
+                connector="@mypc",
+                auto_allow_connector="mypc",
+                auto_rollover=True,
+            )
+            self.assertIn("chat3", ans2)
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(calls[0][1], "")
+            self.assertTrue(calls[0][0].startswith("@mypc "))
+            self.assertIn("Cumulative Progress", calls[0][0])
+            self.assertIn("keep JWT stateless", calls[0][0])
+            self.assertEqual(pin.rollover_count, 2)
+
+            # Pre-submit failure during rollover cancels cleanly and keeps the previous pin URL.
+            prev_url = pin.url
+            pin.prepare_rollover(carried_summary="temp")
+            pin.reserve()
+            pin.release_unused()
+            self.assertEqual(pin.url, prev_url)
+            self.assertFalse(pin.pending)

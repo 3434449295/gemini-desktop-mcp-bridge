@@ -32,28 +32,48 @@ For a custom server, replace the executable and arguments below. Specify one `--
 
 If your Gemini account has **Customize → Connectors → Create custom app (Connect to MCP server)**, you can eliminate prompt-injected tool protocols completely:
 
-1. **Verbatim messaging (`--verbatim`)**: sends only your raw prompt to Gemini Desktop with no injected tool rules. Optionally pass `--auto-allow-connector NAME` (off by default) to auto-click `Allow` on Gemini's in-chat confirmation card for that exact trusted connector and return the real follow-up answer.
-2. **Streamable HTTP MCP server ([mcp_http_server.py](mcp_http_server.py) + [mcp_local_tools.py](mcp_local_tools.py))**: uses `starlette` and `uvicorn` (already installed with `mcp`), supports MCP `2025-11-25` Streamable HTTP, a 256-bit secret path `/mcp-s/<secret>` (returning `404` on `/.well-known/oauth-*` so Gemini connects cleanly behind public HTTPS reverse proxies), and optional `--oauth` (OAuth 2.1 + PKCE S256 + DCR).
+1. **Verbatim messaging (`--verbatim`)**: sends only your raw prompt to Gemini Desktop with no injected tool rules. Supports any custom connector name via `--connector NAME` (no hardcoded `@l`) and optional `--auto-allow-connector NAME` (off by default) to auto-click both 2-button (`Decline / Allow`) and 3-button (`Don't allow / Allow once / Always allow`) cards for that exact trusted connector (up to 600 hops per turn).
+2. **Streamable HTTP MCP gateway ([mcp_http_server.py](mcp_http_server.py) + [mcp_local_tools.py](mcp_local_tools.py) + [mcp_proxy.py](mcp_proxy.py))**:
+   - **`batch_calls` (5–10× effective tool-call budget)**: executes up to **20 sequential calls in ONE MCP invocation** across both local tools and proxied stdio MCP servers (preserving text and `image` blocks) to work around Google's per-conversation MCP call limit.
+   - **Multi-server stdio MCP aggregation**: mount Playwright, Windows UI, Codex, or any local stdio MCP server behind the same connector via `--upstreams` or [mcp-config.example.json](mcp-config.example.json).
+   - **Markdown long-term memory loop**: configure `--memory-file` and `--memory-write-file` together with Gemini's **Saved Info** so Gemini automatically reads your `AGENTS.md` / `memories.md` on the first call and appends durable lessons/decisions back.
+   - **Auto/manual fresh-chat rollover with anti-amnesia rolling summary (`--auto-rollover`)**: when Gemini reaches its per-conversation tool-call limit (or you send `/newchat`), the bridge opens a fresh chat carrying the original goal, cumulative `rolling_summary` (survives multiple consecutive rollovers without losing early decisions), recent history, and `@<connector>`, with automatic pre-submit rollback on UI errors.
+   - **Secret-path auth + `/healthz` + helper script**: uses a 256-bit secret path `/mcp-s/<secret>` (returning `404` on `/.well-known/oauth-*`), optional `--oauth` (OAuth 2.1 + PKCE S256 + DCR), `/healthz` diagnostics, and [start_mcp.ps1](start_mcp.ps1).
 
 ### Step-by-step setup
 
-1. **Start the local MCP server** (read-only by default; add `--enable-write` / `--enable-pwsh` only if needed):
+1. **Start the local MCP gateway** (read-only by default; add `--enable-write` / `--enable-pwsh` only if needed):
    ```powershell
-   .\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace
+   .\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace `
+     --memory-file D:\workspace\AGENTS.md --memory-file D:\workspace\memories.md
+   # Or use a unified JSON config (copy mcp-config.example.json -> mcp-config.json):
+   # .\start_mcp.ps1 -Config .\mcp-config.json -PublicBaseUrl https://mcp.example.com
    ```
-   Copy the printed private route: `/mcp-s/<secret>`.
+   Copy the printed private route `/mcp-s/<secret>` and verify `http://127.0.0.1:18089/healthz`.
 2. **Expose `http://127.0.0.1:18089` behind a publicly trusted HTTPS certificate** (self-signed certs are rejected by Google):
    - **Quick test (Cloudflare Tunnel)**: `cloudflared tunnel --url http://127.0.0.1:18089` → use `https://<assigned>.trycloudflare.com/mcp-s/<secret>`.
    - **Fixed URL (VPS + Caddy)**: forward local `18089` via SSH `-R` or `frp` and add `mcp.example.com { reverse_proxy 127.0.0.1:18089 }` to your `Caddyfile` → use `https://mcp.example.com/mcp-s/<secret>`.
-3. **Link in Gemini**: open **Customize → Connectors → Create custom app**, paste `https://<host>/mcp-s/<secret>`, leave **Client ID / Client Secret blank**, click **Continue**, check the risk consent box, click **Connect**, give it a short name (e.g. `l` for `@l`), and save. Open the saved connector card and change the action permissions from **Always ask** to **Allow**.
-4. **Send verbatim prompts with zero tool injection**:
+3. **Link in Gemini (custom `@<name>`)**: open **Customize → Connectors → Create custom app**, paste `https://<host>/mcp-s/<secret>`, leave **Client ID / Client Secret blank**, click **Continue**, accept the risk dialog, click **Connect**, give it any short name you like (e.g. `l`, `mypc`, `dev` → `@l`, `@mypc`, `@dev`), and save. Open the saved connector card and switch action permissions from **Always ask** to **Allow**.
+4. **Add Gemini Saved Info so Gemini automatically reads & updates your Markdown memory** (without this, fresh chats will not read your `.md` files automatically):
+   Open **Settings → Instructions for Gemini (Saved Info)** and add (replacing `@mypc` and paths with your own):
+   ```text
+   Whenever I mention @mypc:
+   1. On the first tool call of a new conversation, use @mypc batch_calls to read my workspace rules and memory Markdown files in ONE call (e.g. D:\workspace\AGENTS.md and D:\workspace\memories.md) before acting.
+   2. To conserve per-conversation tool-call quota, always bundle multiple reads, searches, edits, or commands into ONE batch_calls invocation (up to 20 steps) or ONE run_pwsh script instead of calling tools one by one.
+   3. When I state a durable preference, finalize a decision, or you discover a reusable lesson, append a concise dated note back to D:\workspace\memories.md using edit_file (never store secrets or ephemeral chatter).
+   ```
+5. **Run with custom `@connector`, `batch_calls`, and automatic fresh-chat rollover**:
    ```powershell
-   .\.venv\Scripts\python.exe bridge.py "@l list workspace files" --verbatim --new-session work --auto-allow-connector l
+   .\.venv\Scripts\python.exe bridge.py "@mypc list workspace files" `
+     --verbatim --new-session work --connector mypc --auto-allow-connector mypc --auto-rollover
+   # Subsequent turns (or manual rollover with "/newchat ..."):
+   .\.venv\Scripts\python.exe bridge.py "continue and record key findings" `
+     --verbatim --session work --connector mypc --auto-allow-connector mypc --auto-rollover
    ```
 
-**Troubleshooting**: if Gemini says *"This MCP server is not supported"*, check that (a) your TLS certificate is issued by a public CA with a full chain, (b) `/.well-known/oauth-*` returns `404` (omit `--oauth` in secret-path mode), and (c) the HTTPS URL is reachable from Google Cloud. After enabling `--enable-write` / `--enable-pwsh`, open the connector card in Gemini to sync the new tools and set their permission to **Allow**.
+**Troubleshooting**: if Gemini says *"This MCP server is not supported"*, check that (a) your TLS certificate is issued by a public CA with a full chain, (b) `/.well-known/oauth-*` returns `404` (omit `--oauth` in secret-path mode), and (c) the HTTPS URL is reachable from Google Cloud. After enabling `--enable-write`, `--enable-pwsh`, or new `--upstreams`, open the connector card in Gemini to re-sync tools and set permissions to **Allow**. Keeping Gemini Desktop open **behind other windows** (covered, not minimized) gives the fastest and most reliable background automation.
 
-Read-only tools (`list_dir`, `glob_files`, `grep_text`, `read_file`) are enabled by default and block sensitive paths (`.ssh`, `.env`, `.*key*`, `.pem`, `mcp-oauth.json`). Keep `/mcp-s/<secret>` private.
+Read-only tools (`batch_calls`, `list_dir`, `glob_files`, `grep_text`, `read_file`) are enabled by default and block sensitive paths (`.ssh`, `.env`, `.*key*`, `.pem`, `mcp-oauth.json`). Keep `/mcp-s/<secret>` private.
 
 ## Resume a conversation (optional)
 

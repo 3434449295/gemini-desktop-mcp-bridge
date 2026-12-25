@@ -39,23 +39,44 @@ py -3.12 -m venv .venv
 
 如果你的账号已开放 Gemini「自訂 → 連接器 → 建立自訂應用程式（連線至 MCP 伺服器）」，可以彻底去掉提示词工具注入，改为两条线解耦：
 
-1. **发消息只原话转述**：给 `bridge.py` 加上 `--verbatim`，不再往输入框塞入工具协议或 JSON 包装，只发送你的原文；若希望自动放行指定受信任连接器的「拒絕 / 允許」卡片并续读真实回答，可显式加上 `--auto-allow-connector <连接器名>`（默认关闭）。
-2. **工具走 Gemini 原生 Streamable HTTP MCP 服务端**：仓库附带 [mcp_http_server.py](mcp_http_server.py) 与 [mcp_local_tools.py](mcp_local_tools.py)（基于 `starlette`/`uvicorn`，无需额外依赖），支持 MCP `2025-11-25` Streamable HTTP、256 位随机密钥路径 `/mcp-s/<secret>`（默认对 `/.well-known/oauth-*` 返回 `404`，避免纯 IP/自建反代触发 Google OAuth 校验失败）以及可选 `--oauth`（OAuth 2.1 + PKCE S256 + DCR）。
+1. **发消息只原话转述**：给 `bridge.py` 加上 `--verbatim`，不再往输入框塞入工具协议或 JSON 包装，只发送你的原文；支持自定义连接器名（`--connector <名>`，不绑死 `@l`），并可显式加 `--auto-allow-connector <名>` 自动放行该受信任连接器的 2 键（`拒絕 / 允許`）与 3 键（`不允許 / 允許一次 / 一律允許`）确认卡片，单轮最多连跳 **600 次**。
+2. **全能 Streamable HTTP MCP 网关**：仓库附带 [mcp_http_server.py](mcp_http_server.py)、[mcp_local_tools.py](mcp_local_tools.py) 与 [mcp_proxy.py](mcp_proxy.py)（基于 `starlette`/`uvicorn`，无需额外依赖），内置：
+   - **`batch_calls` 打包调用（放大单对话额度 5–10 倍）**：1 次 MCP 调用顺序打包最多 **20 步**操作（可混排本地读写/命令与上游代理工具，原样保留文本和截图 `image` 块），大幅突破 Google 对单条对话的 MCP 调用总次数限制；
+   - **多路本地 stdio MCP 聚合**：通过 `--upstreams` 或统一配置文件 [mcp-config.example.json](mcp-config.example.json) 把 Playwright、Windows UI、Codex 等任意本地 stdio MCP 一键汇入同一个连接器；
+   - **Markdown 长期记忆读写闭环**：通过 `--memory-file` / `--memory-write-file` 配合 Gemini「給 Gemini 的說明」，首次调用自动读取规则/记忆 `.md`，并在获得新决策/踩坑/偏好时写回记忆 `.md`；
+   - **自动/手动换新对话续命 + 滚动摘要防失忆**：`bridge.py --auto-rollover` 在单条对话工具次数耗尽（或发送 `/newchat`、`换新对话：...`）时，自动携带「原始目标 + 累计进展（连续多次换窗不失忆）+ 最近历史摘要 + `@<连接器名>`」切到新对话续跑，发送前失败自动回滚不丢原会话；
+   - **256 位随机密钥路径 + 健康检查**：默认 `/mcp-s/<secret>` 并对 `/.well-known/oauth-*` 返回 `404`（规避纯 IP/自建反代触发 Google OAuth 失败），提供 `/healthz` 自检接口、可选 `--oauth`（OAuth 2.1 + PKCE S256 + DCR）和一键启动脚本 [start_mcp.ps1](start_mcp.ps1)。
 
 ### 详细接入步骤
 
-**第 1 步：启动本机 MCP 服务**
+**第 1 步：启动本机 MCP 网关**
+
+方式 1（命令行快速启动）：
 
 ```powershell
-# 默认仅开放只读工具（list_dir / glob_files / grep_text / read_file），可重复传多个 --root
-.\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace
+# 默认仅开放只读工具（batch_calls / list_dir / glob_files / grep_text / read_file），可重复传多个 --root
+.\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace `
+  --memory-file D:\workspace\AGENTS.md `
+  --memory-file D:\workspace\memories.md
 
-# 如需写/改文件或运行 PowerShell，按需显式追加（请谨慎评估风险）：
-# .\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace --enable-write --enable-pwsh
+# 如需写/改文件、写回记忆 md 或运行 PowerShell，按需显式追加（请谨慎评估风险）：
+# .\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace `
+#   --enable-write --enable-pwsh `
+#   --memory-file D:\workspace\AGENTS.md --memory-file D:\workspace\memories.md `
+#   --memory-write-file D:\workspace\memories.md
 ```
 
-启动后终端会打印一条专属随机路径，记下它（不要泄露给他人）：
-`Secret-path MCP route: /mcp-s/<你的随机密钥>`
+方式 2（统一配置文件 + 一键脚本，推荐多目录/聚合多路 stdio MCP 时使用）：
+
+复制 [mcp-config.example.json](mcp-config.example.json) 为 `mcp-config.json`，按需填好 `roots`、`memory_files`、`memory_write_file` 和 `upstreams`（如 Playwright、其他本地 stdio MCP，将 `"disabled": false` 启用），然后运行：
+
+```powershell
+.\start_mcp.ps1 -Config .\mcp-config.json -PublicBaseUrl https://mcp.example.com
+```
+
+启动后终端会打印专属随机路径与健康检查地址（**绝不泄露 `/mcp-s/<secret>`**）：
+- `Secret-path MCP route: /mcp-s/<你的随机密钥>`
+- `Health endpoint: http://127.0.0.1:18089/healthz`
 
 **第 2 步：把 `http://127.0.0.1:18089` 暴露成公网受信任 HTTPS**
 
@@ -76,27 +97,54 @@ Google 云端会直接访问该地址，必须使用**公开受信任 CA 签发�
   ```
   完整地址为 `https://mcp.example.com/mcp-s/<你的随机密钥>`。
 
-**第 3 步：在 Gemini 桌面版 / 网页版绑定连接器**
+**第 3 步：在 Gemini 桌面版 / 网页版绑定连接器（支持自定义 `@<名称>`）**
 
 1. 打开左侧 **自訂 → 連接器**（`https://gemini.google.com/customize/connectors`），点击 **建立自訂應用程式**。
 2. **MCP 伺服器網址** 填入第 2 步拼好的 `https://.../mcp-s/<你的随机密钥>`；**「其他設定」里的用戶端 ID 和用戶端密鑰全部留空**。
 3. 点击 **繼續** → 勾选「我瞭解並接受連結這個自訂應用程式的安全性和隱私權風險」→ 点击 **連結**。
-4. 等待同步完成后，在「儲存自訂應用程式」页把 **應用程式名稱** 改成一个简短好打的名字（例如 `l`，对应識別碼 `@l`）→ 点击 **連結** 保存。
+4. 等待同步完成后，在「儲存自訂應用程式」页把 **應用程式名稱** 改成你喜欢的简短名字（不限 `l`，例如 `l`、`mypc`、`dev`，对应識別碼 `@l`、`@mypc`、`@dev`）→ 点击 **連結** 保存。
 5. 点开刚建好的连接器卡片，在 **可執行的動作** 下把 **唯讀**（以及已开启的 **寫入/刪除**）从「一律詢問」改为 **允許**。
 
-**第 4 步：原话发消息实测**
+**第 4 步（关键）：给 Gemini 写入长期记忆规则，实现自动读取 + 写回 `.md`**
+
+如果不配置这一条，Gemini 在新对话里**不会自动读取你的项目规则和记忆 `.md`**，也就没有跨对话长期记忆。
+
+打开 Gemini 左侧 **設定 → 給 Gemini 的說明（Saved Info / 长期记忆）**，新增下面这条规则（把 `@mypc` 替换成你在第 3 步起的实际连接器名，把路径替换成你自己的 `.md` 路径）：
+
+```text
+当我使用 @mypc 时：
+1. 在新对话首次调用工具前，优先用 @mypc 的 batch_calls 一次性读取我的工作区规则与长期记忆 Markdown（如 D:\workspace\AGENTS.md、D:\workspace\memories.md），再开始执行任务。
+2. 为节省单对话工具调用次数，凡是需要多次读取、搜索、修改或命令执行的步骤，优先合并成一次 batch_calls（最多 20 步）或一次 run_pwsh 脚本完成，不要零碎单步调用。
+3. 当我明确纠正你的做法、敲定长期架构决策、说明个人偏好，或你排查出可复用的踩坑经验时，顺手用 edit_file 追加一条简短带日期的记录写回 D:\workspace\memories.md（绝不写入密钥、Token 或一次性闲聊）。
+```
+
+**第 5 步：原话发消息、打包提效与自动换新对话续命**
 
 ```powershell
-.\.venv\Scripts\python.exe bridge.py "@l 列出工作区目录" --verbatim --new-session work --auto-allow-connector l
+# 新建会话并绑定自定义连接器名（例如 mypc，不限 @l）
+.\.venv\Scripts\python.exe bridge.py "@mypc 列出工作区目录并检查最近改动" `
+  --verbatim --new-session work --connector mypc --auto-allow-connector mypc --auto-rollover
+
+# 续聊同一会话：若本条对话 MCP 工具调用次数用完，自动带「原始目标 + 累计进展 + 最近摘要 + @mypc」开新对话续跑
+.\.venv\Scripts\python.exe bridge.py "继续排查并把结论写回记忆" `
+  --verbatim --session work --connector mypc --auto-allow-connector mypc --auto-rollover
+
+# 也可以随时手动触发换新对话（保留累计进展防失忆）
+.\.venv\Scripts\python.exe bridge.py "/newchat 接着做第二步重构" `
+  --verbatim --session work --connector mypc --auto-allow-connector mypc --auto-rollover
 ```
+
+> **为什么需要 `batch_calls` + `--auto-rollover` 双保险？**
+> Google 服务端对**单条 Gemini 对话**的 MCP 工具调用总次数设有硬上限（与账号总配额无关）。先用 `batch_calls` 把 5–20 步合并为 1 次调用把单对话产能放大 5–10 倍；真碰到超长任务把单对话次数耗尽时，`--auto-rollover` 会自动新开对话重置额度，并把**累计进展（`rolling_summary`）**持久化在本地 session JSON 中，哪怕连续换 3–4 次新对话也不会丢掉最早的决策与目标。
 
 ### 常见连接排查
 
-- **提示「目前不支援這個 MCP 伺服器」**：常见原因有三条——① 证书为自签或缺少中间证书链；② `/.well-known/oauth-*` 返回了 `302` 跳转或对外公告了纯 IP/非 443 端口的 OAuth 端点（请确认不要加 `--oauth`，且反代未拦截 `/.well-known/*`）；③ 公网 HTTPS 入口无法从海外（Google Cloud）访问。
-- **在对话里仍弹出「拒絕 / 允許」卡片**：Gemini 对自定义 MCP 工具在部分会话仍会弹一次确认，加上 `--auto-allow-connector <连接器名>` 可仅对该名称自动点「允許」并续读最终回答。
-- **服务端加了 `--enable-write` / `--enable-pwsh` 但 Gemini 说没权限**：打开 Gemini 連接器卡片刷新一次同步（或重新触发 `tools/list`），并把新出现的「寫入/刪除」分组也设为 **允許**。
+- **提示「目前不支援這個 MCP 伺服器」**：常见原因有三条——① 证书为自签或缺少中间证书链；② `/.well-known/oauth-*` 返回了 `302` 跳转或对外公告了纯 IP/非 443 端口的 OAuth 端点（请确认不要加 `--oauth`，且反代未拦截 `/.well-known/*`）；③ 公网 HTTPS 入口无法从海外（Google Cloud）访问。先访问 `http://127.0.0.1:18089/healthz` 确认本地服务正常。
+- **在对话里仍弹出确认卡片（2 键「拒絕 / 允許」或 3 键「不允許 / 允許一次 / 一律允許」）**：Gemini 对第三方自定义 MCP 在部分会话仍会弹确认。加上 `--auto-allow-connector <你的连接器名>` 可仅对该名称自动点 `一律允許 / 允許` 并续读真实回答（上限 600 次）。
+- **新增了 `--enable-write` / `--enable-pwsh` 或挂载了新的 `--upstreams` 但 Gemini 看不到**：打开 Gemini 連接器卡片刷新同步一次，并把新出现的动作设为 **允許**。
+- **窗口覆盖与最小化**：推荐让 Gemini 窗口保持打开并被其他窗口**遮挡在后台**（最快最稳，不抢焦点）；最小化到任务栏也可用，但 Chromium 会被系统节流，响应与横幅弹出通常会慢几秒。
 
-> **安全边界**：`mcp_http_server.py` 默认仅暴露只读工具且硬屏蔽 `.ssh`、`.env`、`.*key*`、`.pem`、`mcp-oauth.json` 等敏感文件；`--enable-write` 与 `--enable-pwsh` 会让持有密钥路径的云端请求操作指定 `--root` 目录，请务必仅在受信任 HTTPS 后按需开启，绝不公开 `/mcp-s/<secret>` 地址。
+> **安全边界**：`mcp_http_server.py` 默认仅暴露只读工具且硬屏蔽 `.ssh`、`.env`、`.*key*`、`.pem`、`mcp-oauth.json` 等敏感文件；`--enable-write`、`--enable-pwsh` 与 `--upstreams` 会让持有密钥路径的云端请求操作本机，请务必仅在受信任 HTTPS 后按需开启，绝不公开 `/mcp-s/<secret>` 地址。
 
 ## 换成自己的 MCP 服务（本地 stdio 注入模式）
 

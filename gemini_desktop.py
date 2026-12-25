@@ -172,6 +172,8 @@ async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_
             try:
                 pin.reserve()
             except OSError:
+                if getattr(pin, "rolling_over", False):
+                    pin.release_unused()
                 yield {"type": "error", "error": "无法确认首次会话，未发送，未新建。"}
                 return
         submitted = False
@@ -262,6 +264,8 @@ async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_
                                "error": "Gemini 桌面版工具调用停滞，已请求停止生成，未自动重发；请查看原对话。"}
                         return
                     elif kind == "error" and not submitted and text in ("verify", "editor"):
+                        if pin and not url and getattr(pin, "rolling_over", False):
+                            pin.release_unused()
                         print("DSH desktop pre-submit check failed:", text, flush=True)
                         yield {"type": "submitted", "not_sent": True}  # Block fallback after a draft write, not a later user retry.
                         yield {"type": "error", "error": "Gemini 桌面输入校验失败，未自动重发；请检查输入框"}
