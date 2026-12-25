@@ -39,22 +39,64 @@ py -3.12 -m venv .venv
 
 如果你的账号已开放 Gemini「自訂 → 連接器 → 建立自訂應用程式（連線至 MCP 伺服器）」，可以彻底去掉提示词工具注入，改为两条线解耦：
 
-1. **发消息只原话转述**：给 `bridge.py` 加上 `--verbatim`，不再往输入框塞入工具协议或 JSON 包装，只发送你的原文；若希望自动放行指定只读/受信任连接器的「拒絕 / 允許」卡片并续读真实回答，可显式加上 `--auto-allow-connector <连接器名>`（默认关闭）。
-2. **工具走 Gemini 原生 Streamable HTTP MCP 服务端**：仓库附带 [mcp_http_server.py](mcp_http_server.py) 与 [mcp_local_tools.py](mcp_local_tools.py)（基于 `starlette`/`uvicorn`，无需额外依赖），支持 MCP `2025-11-25` Streamable HTTP、256 位随机密钥路径 `/mcp-s/<secret>`（默认对 `/.well-known/oauth-*` 返回 `404`，兼容公网纯 IP/自建 HTTPS 反代）以及可选 `--oauth`（OAuth 2.1 + PKCE S256 + DCR）。
+1. **发消息只原话转述**：给 `bridge.py` 加上 `--verbatim`，不再往输入框塞入工具协议或 JSON 包装，只发送你的原文；若希望自动放行指定受信任连接器的「拒絕 / 允許」卡片并续读真实回答，可显式加上 `--auto-allow-connector <连接器名>`（默认关闭）。
+2. **工具走 Gemini 原生 Streamable HTTP MCP 服务端**：仓库附带 [mcp_http_server.py](mcp_http_server.py) 与 [mcp_local_tools.py](mcp_local_tools.py)（基于 `starlette`/`uvicorn`，无需额外依赖），支持 MCP `2025-11-25` Streamable HTTP、256 位随机密钥路径 `/mcp-s/<secret>`（默认对 `/.well-known/oauth-*` 返回 `404`，避免纯 IP/自建反代触发 Google OAuth 校验失败）以及可选 `--oauth`（OAuth 2.1 + PKCE S256 + DCR）。
+
+### 详细接入步骤
+
+**第 1 步：启动本机 MCP 服务**
 
 ```powershell
-# 1) 启动本机只读 MCP 服务（默认仅开放 list_dir / glob_files / grep_text / read_file；写和命令须显式开启）
+# 默认仅开放只读工具（list_dir / glob_files / grep_text / read_file），可重复传多个 --root
 .\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace
-# 如需写文件或执行 PowerShell，按需追加 --enable-write / --enable-pwsh
 
-# 2) 用你自己的公网受信任 HTTPS 反代（如 Caddy/Let's Encrypt）将 https://<host>/mcp-s/<secret> 转到 127.0.0.1:18089，
-#    再在 Gemini「連接器 → 建立自訂應用程式」填入该 HTTPS 地址并命名（例如 l）
+# 如需写/改文件或运行 PowerShell，按需显式追加（请谨慎评估风险）：
+# .\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace --enable-write --enable-pwsh
+```
 
-# 3) 通过原话模式发消息（零工具注入）
+启动后终端会打印一条专属随机路径，记下它（不要泄露给他人）：
+`Secret-path MCP route: /mcp-s/<你的随机密钥>`
+
+**第 2 步：把 `http://127.0.0.1:18089` 暴露成公网受信任 HTTPS**
+
+Google 云端会直接访问该地址，必须使用**公开受信任 CA 签发的完整 HTTPS 证书**（不能用自签证书）：
+
+- **方式 A（零服务器快速体验：Cloudflare Tunnel）**
+  ```powershell
+  cloudflared tunnel --url http://127.0.0.1:18089
+  ```
+  记下分配的 `https://<随机子域>.trycloudflare.com`，拼上第 1 步的路径即得到完整地址：
+  `https://<随机子域>.trycloudflare.com/mcp-s/<你的随机密钥>`（重启 `cloudflared` 后临时域名会变；固定域名可用 Cloudflare Named Tunnel）。
+- **方式 B（自有 VPS + Caddy 固定地址）**
+  用 SSH 反向隧道（`ssh -NT -R 127.0.0.1:18089:127.0.0.1:18089 user@vps`）或 `frp` 将本机 `18089` 映到 VPS，在 VPS 的 `Caddyfile` 配一段反向代理（Caddy 会自动申请 Let's Encrypt 证书）：
+  ```caddyfile
+  mcp.example.com {
+      reverse_proxy 127.0.0.1:18089
+  }
+  ```
+  完整地址为 `https://mcp.example.com/mcp-s/<你的随机密钥>`。
+
+**第 3 步：在 Gemini 桌面版 / 网页版绑定连接器**
+
+1. 打开左侧 **自訂 → 連接器**（`https://gemini.google.com/customize/connectors`），点击 **建立自訂應用程式**。
+2. **MCP 伺服器網址** 填入第 2 步拼好的 `https://.../mcp-s/<你的随机密钥>`；**「其他設定」里的用戶端 ID 和用戶端密鑰全部留空**。
+3. 点击 **繼續** → 勾选「我瞭解並接受連結這個自訂應用程式的安全性和隱私權風險」→ 点击 **連結**。
+4. 等待同步完成后，在「儲存自訂應用程式」页把 **應用程式名稱** 改成一个简短好打的名字（例如 `l`，对应識別碼 `@l`）→ 点击 **連結** 保存。
+5. 点开刚建好的连接器卡片，在 **可執行的動作** 下把 **唯讀**（以及已开启的 **寫入/刪除**）从「一律詢問」改为 **允許**。
+
+**第 4 步：原话发消息实测**
+
+```powershell
 .\.venv\Scripts\python.exe bridge.py "@l 列出工作区目录" --verbatim --new-session work --auto-allow-connector l
 ```
 
-> **安全边界**：`mcp_http_server.py` 默认仅暴露只读工具且硬屏蔽 `.ssh`、`.env`、`.*key*`、`.pem`、`mcp-oauth.json` 等敏感文件；`--enable-write` 与 `--enable-pwsh` 会让通过认证的云端请求操作指定 `--root` 目录，请务必仅在受信任 HTTPS 隧道后开启，不要泄露 `/mcp-s/<secret>` 地址。
+### 常见连接排查
+
+- **提示「目前不支援這個 MCP 伺服器」**：常见原因有三条——① 证书为自签或缺少中间证书链；② `/.well-known/oauth-*` 返回了 `302` 跳转或对外公告了纯 IP/非 443 端口的 OAuth 端点（请确认不要加 `--oauth`，且反代未拦截 `/.well-known/*`）；③ 公网 HTTPS 入口无法从海外（Google Cloud）访问。
+- **在对话里仍弹出「拒絕 / 允許」卡片**：Gemini 对自定义 MCP 工具在部分会话仍会弹一次确认，加上 `--auto-allow-connector <连接器名>` 可仅对该名称自动点「允許」并续读最终回答。
+- **服务端加了 `--enable-write` / `--enable-pwsh` 但 Gemini 说没权限**：打开 Gemini 連接器卡片刷新一次同步（或重新触发 `tools/list`），并把新出现的「寫入/刪除」分组也设为 **允許**。
+
+> **安全边界**：`mcp_http_server.py` 默认仅暴露只读工具且硬屏蔽 `.ssh`、`.env`、`.*key*`、`.pem`、`mcp-oauth.json` 等敏感文件；`--enable-write` 与 `--enable-pwsh` 会让持有密钥路径的云端请求操作指定 `--root` 目录，请务必仅在受信任 HTTPS 后按需开启，绝不公开 `/mcp-s/<secret>` 地址。
 
 ## 换成自己的 MCP 服务（本地 stdio 注入模式）
 

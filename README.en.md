@@ -35,16 +35,23 @@ If your Gemini account has **Customize → Connectors → Create custom app (Con
 1. **Verbatim messaging (`--verbatim`)**: sends only your raw prompt to Gemini Desktop with no injected tool rules. Optionally pass `--auto-allow-connector NAME` (off by default) to auto-click `Allow` on Gemini's in-chat confirmation card for that exact trusted connector and return the real follow-up answer.
 2. **Streamable HTTP MCP server ([mcp_http_server.py](mcp_http_server.py) + [mcp_local_tools.py](mcp_local_tools.py))**: uses `starlette` and `uvicorn` (already installed with `mcp`), supports MCP `2025-11-25` Streamable HTTP, a 256-bit secret path `/mcp-s/<secret>` (returning `404` on `/.well-known/oauth-*` so Gemini connects cleanly behind public HTTPS reverse proxies), and optional `--oauth` (OAuth 2.1 + PKCE S256 + DCR).
 
-```powershell
-# 1) Start the local read-only MCP server (add --enable-write / --enable-pwsh only if needed)
-.\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace
+### Step-by-step setup
 
-# 2) Expose http://127.0.0.1:18089 behind a publicly trusted HTTPS proxy (e.g. Caddy + Let's Encrypt),
-#    then link https://<host>/mcp-s/<secret> in Gemini Connectors (e.g. named "l")
+1. **Start the local MCP server** (read-only by default; add `--enable-write` / `--enable-pwsh` only if needed):
+   ```powershell
+   .\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace
+   ```
+   Copy the printed private route: `/mcp-s/<secret>`.
+2. **Expose `http://127.0.0.1:18089` behind a publicly trusted HTTPS certificate** (self-signed certs are rejected by Google):
+   - **Quick test (Cloudflare Tunnel)**: `cloudflared tunnel --url http://127.0.0.1:18089` → use `https://<assigned>.trycloudflare.com/mcp-s/<secret>`.
+   - **Fixed URL (VPS + Caddy)**: forward local `18089` via SSH `-R` or `frp` and add `mcp.example.com { reverse_proxy 127.0.0.1:18089 }` to your `Caddyfile` → use `https://mcp.example.com/mcp-s/<secret>`.
+3. **Link in Gemini**: open **Customize → Connectors → Create custom app**, paste `https://<host>/mcp-s/<secret>`, leave **Client ID / Client Secret blank**, click **Continue**, check the risk consent box, click **Connect**, give it a short name (e.g. `l` for `@l`), and save. Open the saved connector card and change the action permissions from **Always ask** to **Allow**.
+4. **Send verbatim prompts with zero tool injection**:
+   ```powershell
+   .\.venv\Scripts\python.exe bridge.py "@l list workspace files" --verbatim --new-session work --auto-allow-connector l
+   ```
 
-# 3) Send verbatim prompts with zero tool injection
-.\.venv\Scripts\python.exe bridge.py "@l list workspace files" --verbatim --new-session work --auto-allow-connector l
-```
+**Troubleshooting**: if Gemini says *"This MCP server is not supported"*, check that (a) your TLS certificate is issued by a public CA with a full chain, (b) `/.well-known/oauth-*` returns `404` (omit `--oauth` in secret-path mode), and (c) the HTTPS URL is reachable from Google Cloud. After enabling `--enable-write` / `--enable-pwsh`, open the connector card in Gemini to sync the new tools and set their permission to **Allow**.
 
 Read-only tools (`list_dir`, `glob_files`, `grep_text`, `read_file`) are enabled by default and block sensitive paths (`.ssh`, `.env`, `.*key*`, `.pem`, `mcp-oauth.json`). Keep `/mcp-s/<secret>` private.
 
