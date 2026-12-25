@@ -12,7 +12,7 @@ if errorlevel 1 (
     ".venv\Scripts\python.exe" -m ensurepip || goto fail
 )
 ".venv\Scripts\python.exe" -m pip install -r requirements.txt || goto fail
-".venv\Scripts\python.exe" -m unittest -v test_bridge || goto fail
+".venv\Scripts\python.exe" -m unittest -v test_bridge test_sessions || goto fail
 echo.
 echo Ready. Open a terminal in this folder and run:
 echo .\.venv\Scripts\python.exe bridge.py "Use multiply to calculate 17 times 23."

@@ -2,14 +2,17 @@
 import argparse
 import asyncio
 import json
+import os
 import sys
 from contextlib import aclosing
+from functools import partial
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 import gemini_desktop
+from sessions import Pin, desktop_lock
 from dsh_gemini_protocol import ToolProtocol, dump
 
 MAX_CALLS = 8
@@ -22,10 +25,10 @@ def approve(label, data):
     return input("Type yes to approve, anything else to cancel: ").strip() == "yes"
 
 
-async def desktop(prompt, marker, url, model, effort):
+async def desktop(prompt, marker, url, model, effort, *, pin=None):
     stream = gemini_desktop.send_chat_stream(
         prompt, [], model=model, effort=[effort] if effort else [],
-        gemini_url=url, tool_marker=marker,
+        gemini_url=url, tool_marker=marker, pin=pin,
     )
     async with aclosing(stream):
         async for event in stream:
@@ -38,7 +41,7 @@ async def desktop(prompt, marker, url, model, effort):
     raise RuntimeError("Desktop stopped without a complete reply")
 
 
-async def chat(session, question, allowed, model="", effort="", ask=desktop, confirm=approve):
+async def chat(session, question, allowed, model="", effort="", ask=desktop, confirm=approve, *, pin=None):
     tools = []
     cursor = None
     seen = set()
@@ -58,7 +61,9 @@ async def chat(session, question, allowed, model="", effort="", ask=desktop, con
         seen.add(cursor)
     if {t["function"]["name"] for t in tools} != set(allowed):
         raise ValueError("An allowed tool was not advertised by this server")
-    url = ""
+    url = pin.url if pin else ""
+    if pin:
+        ask = partial(ask, pin=pin)
     previous = set()
     message = question
     for step in range(MAX_CALLS + 1):
@@ -99,17 +104,33 @@ async def main():
     parser.add_argument("--model", default="", help="Desktop menu label; default: current")
     parser.add_argument("--effort", choices=["low", "medium", "high"], default="")
     parser.add_argument("--allow", action="append", help="One tool name; repeat as needed")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--new-session", metavar="NAME", help="Start a new named conversation")
+    group.add_argument("--session", metavar="NAME", help="Resume only an existing conversation")
     parser.add_argument("--server", nargs=argparse.REMAINDER,
                         help="Trusted executable and arguments; must come last")
     args = parser.parse_args()
     if args.server is not None and (not args.server or not args.allow):
         parser.error("Custom servers need --allow NAME before --server COMMAND")
+    root = Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopMcpBridge"
+    with desktop_lock(root):
+        pin = None
+        if args.session is not None or args.new_session is not None:
+            try:
+                pin = Pin(root, args.session if args.session is not None else args.new_session,
+                          create=args.new_session is not None)
+            except (ValueError, OSError) as exc:
+                parser.error(str(exc))
+        await run(args, pin)
+
+
+async def run(args, pin):
     command = args.server or [sys.executable, str(Path(__file__).with_name("demo_server.py"))]
     params = StdioServerParameters(command=command[0], args=command[1:])
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()
         answer = await chat(session, args.question, args.allow or ["multiply"],
-                            args.model, args.effort)
+                            args.model, args.effort, pin=pin)
         print("".join(c for c in answer if c.isprintable() or c in "\n\t"))
 
 

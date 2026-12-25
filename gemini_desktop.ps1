@@ -972,7 +972,32 @@ try {
     if($r.url){
         $phase='thread'
         reportStage thread
-        if((urlNow) -ne $r.url -or $queryCount -ne $r.count -or $answerCount -ne $r.count){throw 'stale'}
+        if($r.pinned -and (urlNow) -cne $r.url){
+            # Only the exact saved sidebar link. Never choose by title or navigate via New chat.
+            if(!(idleEditor) -or $r.url -cnotmatch '^https://gemini\.google\.com/(?:u/\d+/)?app/[A-Za-z0-9_-]+(?:\?.*)?$'){throw 'stale'}
+            $links=@($nodes | Where-Object {
+                $_.Current.ControlType -eq [Windows.Automation.ControlType]::Hyperlink -and
+                $_.Current.ClassName -match '^mat-mdc-list-item ' -and (val $_).Current.Value -ceq $r.url
+            })
+            if($links.Count -ne 1 -or (urlNow) -cne $priorUrl -or !(idleEditor)){throw 'stale'}
+            press $links[0]
+            traceDelivery restore_thread
+            $limit=[DateTime]::UtcNow.AddSeconds(15)
+            $stable=0
+            do {
+                Start-Sleep -Milliseconds 350
+                $doc=geminiDocument
+                if(!$doc){$stable=0;continue}
+                refresh
+                if((urlNow) -ceq $r.url -and (idleEditor) -and $queryCount -eq $r.count -and $answerCount -eq $r.count){
+                    if((++$stable) -ge 2){break}
+                }else{$stable=0}
+            }while([DateTime]::UtcNow -lt $limit)
+            if($stable -lt 2){throw 'stale'}
+            $tp=$doc.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
+        }
+        if((urlNow) -cne $r.url -or $queryCount -ne $r.count -or $answerCount -ne $r.count){throw 'stale'}
+        if($r.pinned){traceDelivery pinned_thread}
     }else{
         $phase='new'
         reportStage new
@@ -1036,6 +1061,7 @@ try {
         }
     }
     $target=urlNow
+    if($r.pinned -and $r.url -and $target -cne $r.url){throw 'stale'}
     $before=$queryCount
     $previousReplyIds=@(byClass '^markdown ' | ForEach-Object {$_.GetRuntimeId() -join ':'})
     $phase='model'
@@ -1076,14 +1102,14 @@ try {
         if($picker.Current.Name -notmatch "(?:^|\s)($level)(?:[」']|\s|$)"){throw 'effort switch failed'}
     }
     $phase='editor'
-    if((urlNow) -ne $target -or !(idleEditor) -or $queryCount -ne $before -or $answerCount -ne $before){throw 'changed'}
+    if((urlNow) -cne $target -or !(idleEditor) -or $queryCount -ne $before -or $answerCount -ne $before){throw 'changed'}
     if($r.paths){
         $phase='upload'
         reportStage upload
         . "$PSScriptRoot\desktop_upload.ps1"
         Add-Images $r.paths
         refresh
-        if((urlNow) -ne $target -or $queryCount -ne $before -or $edit.Current.ClassName -notmatch '\bql-blank\b'){throw 'changed'}
+        if((urlNow) -cne $target -or $queryCount -ne $before -or $edit.Current.ClassName -notmatch '\bql-blank\b'){throw 'changed'}
     }
     traceDelivery writing
     reportStage verify
@@ -1098,6 +1124,7 @@ try {
     $turnLog=beginTurnLog (Join-Path $appRoot 'logs\gemini.log')
     press $send
     traceDelivery invoked
+    $boundReported=$false
     $acknowledged=$false
     $mismatchSince=$null
     $mismatchLogged=$false
@@ -1124,7 +1151,7 @@ try {
     $until=[DateTime]::UtcNow.AddMinutes(9)
     $nextPreviewCheck=$nextPreviewTrace=$nextNativeCheck=$nextNativeTrace=[DateTime]::MinValue
     $pollState=$previewState='none'
-    $endedSince=$finishedAt=$null
+    $lostSince=$endedSince=$finishedAt=$null
     $reveals=0
     $nextReveal=[DateTime]::MinValue
     # In relay mode watch_stream owns the idle deadline. Keep a standalone
@@ -1137,6 +1164,8 @@ try {
         $previousReady=$readyReply
         $readyReply=$null
         $previousEmpty=$emptySince
+        $previousLost=$lostSince
+        $lostSince=$null
         $previousEnded=$endedSince
         $endedSince=$null
         if(!$previousEmpty){$emptyReadFor=$null}
@@ -1175,6 +1204,20 @@ try {
             }
         }
         $pollState="turns:$queryCount/$($before+1)"
+        # A confirmed new turn can disappear completely on native completion.
+        # Require a readable, idle home page for a full minute. Never navigate,
+        # re-submit, or adopt a different chat to recover an unaddressed turn.
+        if($acknowledged -and !$lockedUrl -and !$before -and !$flat -and
+           $queryCount -eq 0 -and $answerCount -eq 0 -and $u -ceq $target -and
+           $u -cmatch '^https://gemini\.google\.com/(?:u/\d+/)?app/?(?:\?.*)?$' -and
+           (idleEditor) -and (nativeTurnComplete $turnLog) -and (urlNow) -ceq $target){
+            $lostSince=if($previousLost){$previousLost}else{[DateTime]::UtcNow}
+            if([DateTime]::UtcNow -ge $lostSince.AddSeconds(60)){
+                traceDelivery native_lost
+                $phase='lost-turn'
+                throw 'Gemini returned to an empty new chat'
+            }
+        }
         if($queryCount -ne $before+1){continue}
         $pollState='address'
         if((urlNow) -cne $u){$away=[bool]$lockedUrl;continue}
@@ -1252,6 +1295,10 @@ try {
                     traceDelivery question_mismatch
                 }
             }
+        }
+        if($r.pinned -and !$boundReported -and $acknowledged -and (urlNow) -ceq $lockedUrl){
+            emit bound $lockedUrl ($before+1)
+            $boundReported=$true
         }
         if($answerCount -ne $before+1){
             reportPreview @() ''

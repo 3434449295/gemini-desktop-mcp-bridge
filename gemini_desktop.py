@@ -5,6 +5,7 @@ import re
 from datetime import datetime, timedelta
 import os
 from pathlib import Path
+from time import monotonic
 import subprocess
 from contextlib import aclosing
 
@@ -148,7 +149,7 @@ _ACTIVITY = {
 }
 
 
-async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_marker=""):
+async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_marker="", pin=None):
     """Queue concurrent callers, and only retry stale threads before submission."""
     global _current
     if len(prompt) > MAX_EDITOR_CHARS:
@@ -158,32 +159,55 @@ async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_
     if _lock.locked():
         yield {"type": "progress", "text": "正在排队等待 Gemini 桌面版空闲"}
     async with _lock:
-        if url and url != _current[0]:
+        if pin and (pin.pending or pin.url != url):
+            yield {"type": "error", "error": "Gemini 会话绑定已变化，未发送，未新建。"}
+            return
+        if not pin and url and url != _current[0]:
             yield {"type": "error", "error": "Desktop thread changed"}
             return
         req = dict(progress=True, snapshotProgress=True, watchPreview=True, toolMarker=tool_marker, prompt=prompt, model=label, effort=effort[-1].lower() if effort else "",
-                   url=url, count=_current[1] if url else 0, paths=[str(p) for p in paths or ()])
+                   pinned=bool(pin), url=url, count=pin.count if pin else (_current[1] if url else 0), paths=[str(p) for p in paths or ()])
+        if pin and not url:
+            try:
+                pin.reserve()
+            except OSError:
+                yield {"type": "error", "error": "无法确认首次会话，未发送，未新建。"}
+                return
         submitted = False
         acknowledged = False
+        next_notice = 120
         latest = ""
         try:
             async with aclosing(_worker(req)) as source:
                 async for event in source:
                     kind, text = event["type"], event.get("text", "")
+                    if kind == "bound" and pin and submitted:
+                        pin.save(text, event["count"])
+                        continue
                     if kind == "preview":
                         # Verified in the current UI on each renewal, not a cached SSE label.
                         if acknowledged:
                             yield {"type": "generating"}
+                            # Internal renewals don't reset DSH's 660s stream watchdog.
+                            # Publish only fresh, verified activity; never replay UI text.
+                            elapsed = int(monotonic() - sent_at)
+                            if elapsed >= next_notice:
+                                next_notice = elapsed + 120
+                                yield {"type": "progress", "text": f"Gemini 仍在处理，已等待 {elapsed} 秒"}
                         continue
                     if kind == "progress":
-                        if submitted and text == "sent":
+                        if submitted and text == "sent" and not acknowledged:
+                            sent_at = monotonic()
                             acknowledged = True
                         if text in _ACTIVITY:
                             yield {"type": "progress", "text": _ACTIVITY[text]}
                         continue
                     if kind == "unavailable" and not submitted:
+                        if pin and not url:
+                            # The UI explicitly confirmed that no message was sent.
+                            pin.release_unused()
                         print("DSH desktop unavailable before submit:", text, flush=True)
-                        detail = {"loading": "页面未就绪，请检查桌面版加载状态及网络", "consent": "请先在桌面窗口处理首次文件上传政策提示", "busy": "窗口忙或有未发送的草稿", "thread": "对话已切换",
+                        detail = {"loading": "页面未就绪，请检查桌面版加载状态及网络", "consent": "请先在桌面窗口处理首次文件上传政策提示", "busy": "窗口忙或有未发送的草稿", "thread": "无法核对原对话，请在 Gemini 打开原对话后重试；未新建对话",
                                   "connect": "未启动或未登录", "model": "没有可用的指定模型",
                                   "effort": "无法选择思考程度", "upload": "无法添加图片",
                                   "new": "无法新建对话", "editor": "输入框状态已变化"}
@@ -191,6 +215,8 @@ async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_
                         return
                     if kind == "submitted":
                         submitted = True
+                        if pin and not pin.url:
+                            pin.save("", 0)
                         _current = ("", 0)
                         print("DSH desktop submitted:", label or "current", "images:", len(req["paths"]), flush=True)
                         yield {"type": "submitted"}
@@ -207,6 +233,8 @@ async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_
                         latest = text
                         yield {"type": "chunk", "text": text}
                     elif kind == "done" and submitted and latest:
+                        if pin:
+                            pin.save(text, event["count"])
                         _current = (text, event["count"])
                         print("DSH desktop complete; turn:", event["count"], flush=True)
                         yield {"type": "done", "reply": latest, "gemini_url": text}
@@ -215,6 +243,10 @@ async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_
                         print("DSH desktop: confirmed Gemini error reply", flush=True)
                         yield {"type": "error", "upstream_failure": True,
                                "error": UPSTREAM_ERROR}
+                        return
+                    elif kind == "error" and submitted and text == "lost-turn":
+                        print("DSH desktop: confirmed turn disappeared after completion", flush=True)
+                        yield {"type": "error", "error": "Gemini 已结束本轮，桌面窗口已回到空白新对话，未能读到回复。请先查看 Gemini 历史记录；未自动重发。"}
                         return
                     elif kind == "error" and submitted and text == "empty-turn":
                         print("DSH desktop: Gemini ended the turn without an answer", flush=True)
