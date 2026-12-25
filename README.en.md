@@ -1,15 +1,19 @@
-# Gemini Desktop MCP Bridge
+# Gemini Web & Desktop MCP Bridge
 
-**Turn Gemini Desktop on Windows into a full local MCP agent with batched tool calls, multi-MCP aggregation, Markdown long-term memory, and automatic fresh-chat rollover.** No Gemini API key or browser extension required. Supports both **Verbatim + Gemini Native MCP Connector Gateway (recommended)** and **local stdio step-by-step approval**.
+**Turn Gemini Web (default, via Edge/Chrome extension — faster and more stable) or Gemini Desktop on Windows (`--transport desktop` fallback) into a full local MCP agent with batched tool calls, multi-MCP aggregation, Markdown long-term memory, and automatic fresh-chat rollover.** No Gemini API key required. Supports both **Verbatim + Gemini Native MCP Connector Gateway (recommended)** and **local stdio step-by-step approval**.
 
-[简体中文](README.md) · [MIT](LICENSE) · Windows PowerShell 5.1 · Python 3.12
+[简体中文](README.md) · [MIT](LICENSE) · Edge/Chrome MV3 Extension · Windows PowerShell 5.1 · Python 3.12
 
-> Unofficial Windows UI Automation bridge for the signed-in Gemini desktop app (not a Google project).
+> Unofficial bridge driving signed-in **Gemini Web** (`https://gemini.google.com/app`) by default via a local MV3 browser extension, with Windows UI Automation for **Gemini Desktop** kept as an opt-in fallback (not a Google project).
+>
+> **Why Web mode is now the default (Desktop 4-hour stall note):**
+> Gemini Desktop on Windows (e.g. `v1.29.3`) hardcodes a **4-hour stale-reload** (`Hs = 14400 * 1e3`): once 4 hours have passed since the last load, the next window `focus` event silently calls `webContents.reloadIgnoringCache()` with no loading screen, which leaves a solid black window for up to several minutes (especially over proxies). **Web mode (`--transport web`, default)** uses normal browser caching without the 4-hour black-screen stall while keeping full support for `@<connector>` native MCP, auto-allow banners, and chat rollover. Pass `--transport desktop` whenever you want the desktop app fallback.
 
 ## Feature Overview
 
 | Feature | What it does | Entry / Flags |
 |---|---|---|
+| **Web default + Desktop fallback** | Drives `gemini.google.com` via Edge/Chrome MV3 extension by default (avoids Desktop's 4-hour uncached reload stall); Windows Desktop UIA kept as fallback | `--transport web` (default), `--transport desktop`, `--init-ext` |
 | **Verbatim messaging** | Sends your raw prompt directly with zero injected tool protocol or JSON wrapper | `bridge.py --verbatim` |
 | **Native Streamable HTTP MCP gateway** | Supports MCP `2025-11-25`, 256-bit secret path `/mcp-s/<secret>` (`404` on `/.well-known/oauth-*` for reverse proxies), plus optional OAuth 2.1 + PKCE S256 + DCR | [mcp_http_server.py](mcp_http_server.py) |
 | **Local workspace & shell tools** | Read-only by default (`list_dir`, `glob_files`, `grep_text`, `read_file`) with sensitive path denylist (`.ssh`, `.env`, `.*key*`, `.pem`, `mcp-oauth.json`); opt-in write/edit/PowerShell | `--root`, `--enable-write`, `--enable-pwsh` |
@@ -20,14 +24,12 @@
 | **Auto/manual chat rollover + anti-amnesia** | On per-chat tool quota exhaustion (or `/newchat`), opens a fresh chat carrying the original goal, cumulative `rolling_summary` (survives multiple rollovers), recent history, and `@<connector>`, with pre-submit rollback on UI errors | `--auto-rollover`, `--rollover-budget` |
 | **Markdown long-term memory loop** | Combines Gemini **Saved Info** with `--memory-file` / `--memory-write-file` so fresh chats read rules/memory `.md` on first call and append durable lessons/decisions back | `--memory-file`, `--memory-write-file` |
 | **Unified JSON config, helper script & `/healthz`** | Configure roots, memory files, and upstreams in one JSON file with a ready-to-use launcher and health check | [mcp-config.example.json](mcp-config.example.json), [start_mcp.ps1](start_mcp.ps1), `/healthz` |
-| **Reliable background desktop automation** | Works while covered behind other windows (recommended) or minimized; handles long-chat `turn-content-visibility` turn counts, turn-count resync, and non-`/app` subpage recovery | [gemini_desktop.ps1](gemini_desktop.ps1) |
+| **Reliable background automation (Web + Desktop)** | Web extension keeps tabs alive and auto-allows MCP banners in background browser windows; Desktop fallback supports covered/minimized windows (note: Desktop forces an uncached reload every ~4h on focus) | [extension/](extension/), [gemini_web.py](gemini_web.py), [gemini_desktop.ps1](gemini_desktop.ps1) |
 | **Local stdio manual-approval mode** | Run trusted local stdio MCP servers with terminal confirmation (`yes`) before each call and before sending results back | `bridge.py --allow TOOL --server CMD` |
 
 ## Try it
 
-Use an unlocked Windows desktop with Windows PowerShell 5.1, Python 3.12 and Gemini installed under `%LOCALAPPDATA%\Google\Gemini`. Sign in, handle any first-run dialogs and leave the editor empty. Use only one bridge process at a time.
-
-**Without Git:** Download the [main branch ZIP](https://github.com/3434449295/gemini-desktop-mcp-bridge/archive/refs/heads/main.zip). Extract to a fresh folder and double-click [setup.cmd](setup.cmd). It uses the Windows `py` launcher, creates or reuses a local Python 3.12 virtual environment, downloads dependencies and runs offline checks without messaging Gemini. When it says Ready, open a terminal in that folder and run the last line below.
+**Without Git:** Download the [main branch ZIP](https://github.com/3434449295/gemini-desktop-mcp-bridge/archive/refs/heads/main.zip). Extract to a fresh folder and double-click [setup.cmd](setup.cmd). It uses the Windows `py` launcher, creates or reuses a local Python 3.12 virtual environment, downloads dependencies and runs offline checks without messaging Gemini.
 
 **With Git:**
 
@@ -36,8 +38,20 @@ git clone https://github.com/3434449295/gemini-desktop-mcp-bridge.git
 cd gemini-desktop-mcp-bridge
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
-.\.venv\Scripts\python.exe bridge.py "Use the multiply tool to calculate 17 times 23."
 ```
+
+**One-time browser extension setup (default Web mode):**
+1. Generate a local random pairing token and `extension/config.js` (binds `127.0.0.1:18766` by default; gitignored):
+   ```powershell
+   .\.venv\Scripts\python.exe bridge.py --init-ext
+   ```
+2. Open `edge://extensions` or `chrome://extensions`, enable **Developer mode**, click **Load unpacked**, and select the `extension` folder.
+3. Sign into `https://gemini.google.com/app` in that browser and keep it open, then run:
+   ```powershell
+   .\.venv\Scripts\python.exe bridge.py "Use the multiply tool to calculate 17 times 23."
+   ```
+
+> **Desktop fallback (`--transport desktop`):** Install and sign into Gemini Desktop under `%LOCALAPPDATA%\Google\Gemini` on Windows and pass `--transport desktop` (or set `GEMINI_BRIDGE_TRANSPORT=desktop`). Note that Gemini Desktop forces an uncached `reloadIgnoringCache()` every ~4 hours on focus (causing a 1–3 minute black-screen stall), so default `--transport web` is recommended for daily use.
 
 The bundled [demo server](demo_server.py) only multiplies integers. Review the proposed arguments and type `yes` to execute. Review the result (391) and type `yes` again to share it with Gemini. Any other input cancels. A direct answer with no confirmation means **no tool ran**.
 
@@ -111,6 +125,6 @@ The bridge sends the question and allowed tool definitions to Gemini once per in
 
 - Starting a server runs local code **before approval**. This is not a sandbox. Denying result sharing cannot undo a tool's effects.
 - Keep secrets out of prompts, command history and schemas. Shared content may be retained in Gemini history. The worker records local diagnostic metadata and may check Gemini's local turn-completion log. Redact reports before sharing.
-- UI labels target English and Chinese. App updates can break detection. A minimized window may briefly restore and widen to recover the model picker. If the app log says an answer is complete but a covered window has not repainted, the window is briefly raised and put back without taking keyboard focus. A page reload before sending is waited out until an empty chat is confirmed. Check for drafts or dialogs before retrying. There is no browser fallback. Respect applicable terms and account limits.
+- Web mode requires Edge/Chrome to stay open with the unpacked `extension/` loaded. Desktop fallback (`--transport desktop`) uses Windows UI Automation (targeting English and Chinese labels); note that Gemini Desktop triggers an uncached reload every ~4 hours on focus (temporary black window stall), and lock screens or app updates can interrupt desktop UI automation. Respect applicable terms and account limits.
 
 Run `.\.venv\Scripts\python.exe -m unittest -v` for real local stdio with scripted Gemini replies. The [PowerShell tests](README.md#离线测试) simulate desktop states. No model calls are needed.

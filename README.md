@@ -1,15 +1,19 @@
-# Gemini Desktop MCP Bridge
+# Gemini Web & Desktop MCP Bridge
 
-**把 Windows 上的 Gemini 桌面版升级为可调用全套本地 MCP 工具、自带长期记忆与自动换窗续命的桌面代理桥。** 无需 Gemini API Key、无需浏览器扩展，支持 **纯原话转述 + Gemini 原生 MCP 连接器网关（推荐）** 与 **本地 stdio 逐步审批** 两种工作模式。
+**把 Gemini 网页版（默认，经 Edge/Chrome 扩展，更稳更快）或 Windows 桌面版（`--transport desktop` 备用）升级为可调用全套本地 MCP 工具、自带长期记忆与自动换窗续命的本地代理桥。** 无需 Gemini API Key，支持 **纯原话转述 + Gemini 原生 MCP 连接器网关（推荐）** 与 **本地 stdio 逐步审批** 两种工作模式。
 
-[English](README.en.md) · [MIT](LICENSE) · Windows PowerShell 5.1 · Python 3.12
+[English](README.en.md) · [MIT](LICENSE) · Edge/Chrome MV3 Extension · Windows PowerShell 5.1 · Python 3.12
 
-> 这是基于 Windows UI Automation 操作已登录 Gemini 桌面版窗口的独立开源桥接器（非 Google 官方项目）。
+> 本项目默认通过本机浏览器扩展驱动已登录的 **Gemini 网页版**（`https://gemini.google.com/app`），同时保留 Windows UI Automation 驱动 **Gemini 桌面版**作为备用（非 Google 官方项目）。
+>
+> **为什么默认改用网页版（桌面版已知坑备注）？**
+> 实测 Windows Gemini 桌面版（如 `v1.29.3`）内部硬编码了 **4 小时自动过期重载机制**（`Hs = 14400 * 1e3`）：只要距离上次加载满 4 小时，下一次窗口重新获得焦点时就会在**无任何加载提示**的情况下强制执行无缓存硬刷新（`reloadIgnoringCache()`），走代理时可能直接**卡黑屏长达数分钟**。网页版走浏览器正常缓存，不会触发该 4 小时无缓存黑屏，且同样完整支持 `@<连接器>` 原生 MCP、确认横幅自动放行与自动换窗续命；如确实需要走桌面客户端，传 `--transport desktop` 即可切回。
 
 ## 核心功能一览
 
 | 功能模块 | 说明 | 对应入口 / 参数 |
 |---|---|---|
+| **默认网页版 + 桌面版备用** | 默认经 Edge/Chrome MV3 扩展驱动 `gemini.google.com`（复用浏览器缓存、规避桌面版 4 小时强制清缓存黑屏）；保留 Windows 桌面版 UIA 驱动作备用 | `--transport web`（默认）、`--transport desktop`、`--init-ext` |
 | **纯原话转述** | 不再往输入框塞长段工具协议或 JSON 包装，只发送你的原文，彻底消除草稿冲突和工具协议误触发 | `bridge.py --verbatim` |
 | **原生 Streamable HTTP MCP 网关** | 支持 MCP `2025-11-25`、256 位随机密钥路径 `/mcp-s/<secret>`（默认对 `/.well-known/oauth-*` 返回 `404` 规避反代报错），亦支持可选 OAuth 2.1 + PKCE S256 + DCR | [mcp_http_server.py](mcp_http_server.py) |
 | **本地文件与命令工具** | 默认仅开放只读工具（`list_dir` / `glob_files` / `grep_text` / `read_file`），并硬屏蔽 `.ssh`、`.env`、`.*key*`、`.pem`、`mcp-oauth.json`；按需显式开启写/改与 PowerShell | `--root`、`--enable-write`、`--enable-pwsh` |
@@ -20,12 +24,10 @@
 | **自动 / 手动换新对话续命 + 防失忆** | 单条对话工具调用额度耗尽（或发送 `/newchat`、`换新对话：...`）时，自动携带「原始目标 + 累计进展 `rolling_summary` + 最近历史摘要 + `@<连接器名>`」开新对话续跑；连续换多次也不丢早期决策，发送前失败自动回滚不丢原会话 | `--auto-rollover`、`--rollover-budget` |
 | **Markdown 长期记忆读写闭环** | 配合 Gemini「給 Gemini 的說明」与服务端 `--memory-file` / `--memory-write-file`，新对话自动读取规则/记忆 `.md`，并在获得新决策、偏好或踩坑结论时自动追加写回记忆 `.md` | `--memory-file`、`--memory-write-file` |
 | **一键启动、配置化与健康检查** | 支持单个 JSON 文件统一管理目录、记忆文件与上游 MCP，提供 `/healthz` 自检接口与 PowerShell 一键启动脚本 | [mcp-config.example.json](mcp-config.example.json)、[start_mcp.ps1](start_mcp.ps1)、`/healthz` |
-| **后台桌面稳健交互** | 支持窗口被覆盖（推荐）或最小化无焦点恢复；修复长对话 `turn-content-visibility` 轮次裁剪、绑定轮数自动对齐与非 `/app` 子页恢复 | [gemini_desktop.ps1](gemini_desktop.ps1) |
+| **后台稳健交互（网页版 + 桌面版）** | 网页版经扩展自动保活标签页、支持后台窗口与确认横幅自动放行；桌面版备用模式支持窗口被覆盖/最小化与非 `/app` 子页恢复（注意桌面版每 4 小时切焦会触发一次官方无缓存重载黑屏） | [extension/](extension/)、[gemini_web.py](gemini_web.py)、[gemini_desktop.ps1](gemini_desktop.ps1) |
 | **本地 stdio 人工逐步审批模式** | 不使用公网连接器时，也可直接连接本机 stdio MCP，由终端逐次展示参数与结果、输入 `yes` 后才执行与回传 | `bridge.py --allow <工具> --server <命令>` |
 
-## 快速开始（两种模式）
-
-在交互式 Windows 桌面登录 Gemini，确认应用安装在 `%LOCALAPPDATA%\Google\Gemini`、输入框为空，并关闭其他正在控制同一窗口的程序。
+## 快速开始（默认网页版 / 备用桌面版）
 
 **安装依赖（任选其一）：**
 - **不想用 Git**：[下载 main 分支 ZIP](https://github.com/3434449295/gemini-desktop-mcp-bridge/archive/refs/heads/main.zip)，解压后双击 [setup.cmd](setup.cmd)（需要 Python 3.12 与 Windows `py` 启动器，自动创建 `.venv` 并跑离线自测，不会向 Gemini 发消息）。
@@ -36,6 +38,16 @@
   py -3.12 -m venv .venv
   .\.venv\Scripts\python.exe -m pip install -r requirements.txt
   ```
+
+**初始化并加载浏览器扩展（默认网页版，一次性操作）：**
+1. 生成本机随机配对 Token 与 `extension/config.js`（默认监听 `127.0.0.1:18766`，已加入 `.gitignore` 不入库）：
+   ```powershell
+   .\.venv\Scripts\python.exe bridge.py --init-ext
+   ```
+2. 打开 Edge（`edge://extensions`）或 Chrome（`chrome://extensions`），开启**开发人员模式** → 点击**加载解压缩的扩展** → 选择本仓库的 `extension` 目录。
+3. 在该浏览器中登录 `https://gemini.google.com/app` 并保持浏览器打开即可。
+
+> **备用桌面版模式（`--transport desktop`）**：若不方便装扩展，可在 Windows 安装登录 Gemini 桌面版（`%LOCALAPPDATA%\Google\Gemini`），在命令行加上 `--transport desktop`（或设环境变量 `GEMINI_BRIDGE_TRANSPORT=desktop`）。注意：Gemini 桌面版每隔 **4 小时**切回焦点时会触发官方强制 `reloadIgnoringCache()` 无提示黑屏（可能卡 1–3 分钟），日常仍优先建议默认网页版。
 
 - 想用**原生 MCP + 纯原话 + 长期记忆 + 自动换新对话**：直接看下一节「[原话转述 + Gemini 原生自定义 MCP 连接器（推荐）](#原话转述--gemini-原生自定义-mcp-连接器推荐)」。
 - 想零配置先体验**本地 stdio 人工审批模式**，运行随仓库附带的 [乘法服务](demo_server.py)：
@@ -169,12 +181,15 @@ Google 云端会直接访问该地址，必须使用**公开受信任 CA 签发�
 ### 常用命令行参数速查
 
 **`bridge.py`（发消息与会话控制）**
+- `--transport web|desktop`：传输后端，默认 `web`（Edge/Chrome 扩展驱动网页版，推荐）；`desktop` 为 Windows 桌面版备用（注意桌面版每 4 小时切焦会触发一次官方强制无缓存重载黑屏）。也可用环境变量 `GEMINI_BRIDGE_TRANSPORT` 指定。
+- `--init-ext`：生成本地配对 Token 与 `extension/config.js` 并打印浏览器加载步骤。
+- `--ext-port <端口>` / `--ext-connect-timeout <秒>`：网页版扩展桥接端口（默认 `18766`）与等待连接超时（默认 `15` 秒）。
 - `--verbatim`：纯原话转述，不注入任何工具协议。
 - `--connector <名>`：自定义 Gemini 原生连接器名（如 `mypc` / `@mypc`），用于换新对话自动补前缀。
-- `--auto-allow-connector <名>`：仅对该连接器自动点 2 键/3 键确认横幅（上限 600 次，默认关闭）。
+- `--auto-allow-connector <名>`：仅对该连接器自动点 2 键/3 键确认横幅（上限 600 次，默认关闭；网页版与桌面版均支持）。
 - `--auto-rollover` / `--rollover-budget <字数>`：单对话工具次数耗尽（或发送 `/newchat`、`换新对话：...`）时自动带滚动摘要开新对话续命。
 - `--new-session <名>` / `--session <名>`：新建或精确续聊命名会话。
-- `--model <菜单名>` / `--effort low|medium|high`：指定桌面版模型与思考强度。
+- `--model <菜单名>` / `--effort low|medium|high`：指定模型与思考强度。
 
 **`mcp_http_server.py`（本地 Streamable HTTP MCP 网关）**
 - `--config <json>`：使用统一配置文件（参考 [mcp-config.example.json](mcp-config.example.json)）。
@@ -214,7 +229,7 @@ Google 云端会直接访问该地址，必须使用**公开受信任 CA 签发�
 - **启动服务本身就是运行本机代码**，发生在工具确认之前。只使用可信服务，无沙箱。工具执行后拒绝回传不能撤销已发生的操作。
 - 问题和允许的工具描述、参数定义会发送给 Gemini；获批的结果也会进入 Gemini 对话，可能保留在账户历史中。不要在参数、提示词或结果中放密钥。终端命令也可能进入本机历史。
 - 本地工作进程记录阶段、时间等诊断信息，可能读取应用日志中的本轮完成事件。不要公开上传自己的日志、配置或会话。请遵守服务条款及账户使用限制。
-- UI 自动化依赖桌面布局与控件名称，主要匹配简中、繁中及英文。锁屏、应用更新、多个用户并发操作都可能导致失败。没有网页回退。
+- 网页版依赖 Edge/Chrome 浏览器保持打开并启用 `extension/` 扩展；桌面版备用模式（`--transport desktop`）依赖 Windows UI 自动化与桌面版布局（主要匹配简中、繁中及英文），且桌面版存在每 4 小时切焦强制清缓存重载导致短暂黑屏卡顿的官方行为，锁屏或应用更新也可能导致桌面模式失败。
 
 ## 离线测试
 

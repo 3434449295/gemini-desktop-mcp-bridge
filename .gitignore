@@ -7,5 +7,8 @@ __pycache__/
 *.local.*
 *.json
 !mcp-config.example.json
+!extension/manifest.json
+extension/config.js
+.ext-token
 *.pem
 *.db*

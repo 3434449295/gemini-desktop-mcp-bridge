@@ -1,4 +1,4 @@
-"""Let Gemini Desktop propose calls to a local stdio MCP server."""
+"""Let Gemini Web (default, via browser extension) or Gemini Desktop (fallback) call local MCP tools."""
 import argparse
 import asyncio
 import json
@@ -13,6 +13,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 import gemini_desktop
+import gemini_web
+from ext_hub import DEFAULT_EXT_PORT
 from sessions import Pin, desktop_lock
 from dsh_gemini_protocol import ToolProtocol, dump
 
@@ -196,6 +198,41 @@ def approve(label, data):
     return input("Type yes to approve, anything else to cancel: ").strip() == "yes"
 
 
+async def web(
+    prompt,
+    marker,
+    url,
+    model,
+    effort,
+    *,
+    pin=None,
+    auto_allow_connector="",
+    ext_port=DEFAULT_EXT_PORT,
+    connect_timeout=15.0,
+):
+    stream = gemini_web.send_chat_stream(
+        prompt,
+        [],
+        model=model,
+        effort=[effort] if effort else [],
+        gemini_url=url,
+        tool_marker=marker,
+        pin=pin,
+        auto_allow_connector=auto_allow_connector,
+        port=ext_port,
+        connect_timeout=connect_timeout,
+    )
+    async with aclosing(stream):
+        async for event in stream:
+            if event["type"] == "progress":
+                print(event["text"], file=sys.stderr)
+            elif event["type"] == "error":
+                raise RuntimeError(event["error"])
+            elif event["type"] == "done":
+                return event["reply"], event["gemini_url"]
+    raise RuntimeError("Gemini Web stopped without a complete reply")
+
+
 async def desktop(prompt, marker, url, model, effort, *, pin=None, auto_allow_connector=""):
     stream = gemini_desktop.send_chat_stream(
         prompt, [], model=model, effort=[effort] if effort else [],
@@ -340,10 +377,38 @@ async def verbatim_chat(
     return reply
 
 
+def _default_transport():
+    raw = os.environ.get("GEMINI_BRIDGE_TRANSPORT", "web").strip().lower()
+    return raw if raw in ("web", "desktop") else "web"
+
+
 async def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("question")
-    parser.add_argument("--model", default="", help="Desktop menu label; default: current")
+    parser.add_argument("question", nargs="?", help="Prompt to send to Gemini (omit only with --init-ext)")
+    parser.add_argument(
+        "--transport",
+        choices=["web", "desktop"],
+        default=_default_transport(),
+        help="Transport backend: 'web' (default, Edge/Chrome extension — recommended) or 'desktop' (Windows Gemini app fallback; note: desktop app forces an uncached reload every ~4h on focus)",
+    )
+    parser.add_argument(
+        "--ext-port",
+        type=int,
+        default=int(os.environ.get("GEMINI_BRIDGE_EXT_PORT", str(DEFAULT_EXT_PORT))),
+        help=f"Localhost port for the browser extension in web mode (default: {DEFAULT_EXT_PORT})",
+    )
+    parser.add_argument(
+        "--ext-connect-timeout",
+        type=float,
+        default=15.0,
+        help="Seconds to wait for the browser extension to connect in web mode (default: 15)",
+    )
+    parser.add_argument(
+        "--init-ext",
+        action="store_true",
+        help="Generate local pairing token and extension/config.js for web mode, then exit",
+    )
+    parser.add_argument("--model", default="", help="Gemini model menu label; default: current")
     parser.add_argument("--effort", choices=["low", "medium", "high"], default="")
     parser.add_argument("--verbatim", action="store_true",
                         help="Send raw prompt verbatim with no injected tool protocol (for Gemini native MCP connectors)")
@@ -362,11 +427,22 @@ async def main():
     parser.add_argument("--server", nargs=argparse.REMAINDER,
                         help="Trusted executable and arguments; must come last")
     args = parser.parse_args()
+    root = Path(os.environ.get("LOCALAPPDATA", str(Path.home()))) / "GeminiDesktopMcpBridge"
+    if args.init_ext:
+        ext_dir = Path(__file__).resolve().parent / "extension"
+        _, cfg = gemini_web.init_extension(root, ext_dir, port=args.ext_port)
+        print(f"Generated extension config: {cfg}")
+        print(f"1. Open edge://extensions or chrome://extensions and enable Developer mode.")
+        print(f"2. Click 'Load unpacked' and select: {ext_dir}")
+        print(f"3. Make sure you are signed into https://gemini.google.com/app in that browser.")
+        print(f"4. Run: python bridge.py \"Hello\"  (uses --transport web on 127.0.0.1:{args.ext_port})")
+        return
+    if not args.question:
+        parser.error("the following arguments are required: question (unless using --init-ext)")
     if args.verbatim and (args.server is not None or args.allow):
         parser.error("--verbatim cannot be combined with --server or --allow")
     if args.server is not None and (not args.server or not args.allow):
         parser.error("Custom servers need --allow NAME before --server COMMAND")
-    root = Path(os.environ["LOCALAPPDATA"]) / "GeminiDesktopMcpBridge"
     with desktop_lock(root):
         pin = None
         if args.session is not None or args.new_session is not None:
@@ -379,9 +455,18 @@ async def main():
 
 
 async def run(args, pin):
+    transport = getattr(args, "transport", "web")
+    if transport == "desktop":
+        ask_fn = desktop
+    else:
+        ask_fn = partial(
+            web,
+            ext_port=getattr(args, "ext_port", DEFAULT_EXT_PORT),
+            connect_timeout=getattr(args, "ext_connect_timeout", 15.0),
+        )
     if args.verbatim:
         answer = await verbatim_chat(
-            args.question, args.model, args.effort, pin=pin,
+            args.question, args.model, args.effort, ask=ask_fn, pin=pin,
             connector=args.connector,
             auto_allow_connector=args.auto_allow_connector,
             auto_rollover=args.auto_rollover,
@@ -394,7 +479,7 @@ async def run(args, pin):
     async with stdio_client(params) as streams, ClientSession(*streams) as session:
         await session.initialize()
         answer = await chat(session, args.question, args.allow or ["multiply"],
-                            args.model, args.effort, pin=pin)
+                            args.model, args.effort, ask=ask_fn, pin=pin)
         print("".join(c for c in answer if c.isprintable() or c in "\n\t"))
 
 

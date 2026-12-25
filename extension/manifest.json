@@ -1,0 +1,19 @@
+{
+  "manifest_version": 3,
+  "name": "Gemini Web MCP Bridge",
+  "version": "1.0.0",
+  "description": "Bridge local Edge/Chrome Gemini Web tab to gemini-desktop-mcp-bridge.",
+  "permissions": [
+    "tabs",
+    "scripting",
+    "alarms",
+    "debugger"
+  ],
+  "host_permissions": [
+    "https://gemini.google.com/*",
+    "http://127.0.0.1/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  }
+}
