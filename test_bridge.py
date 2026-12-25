@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from bridge import chat
+from bridge import chat, verbatim_chat
 from dsh_gemini_protocol import ToolProtocol
 
 CALL = ' {"name":"multiply","arguments":{"a":17,"b":23}}'
@@ -80,3 +80,14 @@ class BridgeTests(unittest.IsolatedAsyncioTestCase):
                       protocol.marker + CALL.replace('"b"', '"c"')):
             with self.subTest(reply=reply), self.assertRaises(ValueError):
                 protocol.result(reply)
+
+    async def test_verbatim_mode_sends_raw_prompt_without_injection(self):
+        seen = []
+
+        async def ask(prompt, marker, url, model, effort, *, pin=None, auto_allow_connector=""):
+            seen.append((prompt, marker, url, auto_allow_connector))
+            return "raw reply", "https://gemini.google.com/app/test"
+
+        ans = await verbatim_chat("@l list desktop", ask=ask, auto_allow_connector="l")
+        self.assertEqual(ans, "raw reply")
+        self.assertEqual(seen, [("@l list desktop", "", "", "l")])

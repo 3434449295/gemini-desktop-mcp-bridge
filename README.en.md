@@ -28,6 +28,26 @@ For a custom server, replace the executable and arguments below. Specify one `--
 .\.venv\Scripts\python.exe bridge.py "Use multiply for 6 times 7." --allow multiply --server .\.venv\Scripts\python.exe demo_server.py
 ```
 
+## Verbatim mode + Gemini native MCP connector (recommended)
+
+If your Gemini account has **Customize → Connectors → Create custom app (Connect to MCP server)**, you can eliminate prompt-injected tool protocols completely:
+
+1. **Verbatim messaging (`--verbatim`)**: sends only your raw prompt to Gemini Desktop with no injected tool rules. Optionally pass `--auto-allow-connector NAME` (off by default) to auto-click `Allow` on Gemini's in-chat confirmation card for that exact trusted connector and return the real follow-up answer.
+2. **Streamable HTTP MCP server ([mcp_http_server.py](mcp_http_server.py) + [mcp_local_tools.py](mcp_local_tools.py))**: uses `starlette` and `uvicorn` (already installed with `mcp`), supports MCP `2025-11-25` Streamable HTTP, a 256-bit secret path `/mcp-s/<secret>` (returning `404` on `/.well-known/oauth-*` so Gemini connects cleanly behind public HTTPS reverse proxies), and optional `--oauth` (OAuth 2.1 + PKCE S256 + DCR).
+
+```powershell
+# 1) Start the local read-only MCP server (add --enable-write / --enable-pwsh only if needed)
+.\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace
+
+# 2) Expose http://127.0.0.1:18089 behind a publicly trusted HTTPS proxy (e.g. Caddy + Let's Encrypt),
+#    then link https://<host>/mcp-s/<secret> in Gemini Connectors (e.g. named "l")
+
+# 3) Send verbatim prompts with zero tool injection
+.\.venv\Scripts\python.exe bridge.py "@l list workspace files" --verbatim --new-session work --auto-allow-connector l
+```
+
+Read-only tools (`list_dir`, `glob_files`, `grep_text`, `read_file`) are enabled by default and block sensitive paths (`.ssh`, `.env`, `.*key*`, `.pem`, `mcp-oauth.json`). Keep `/mcp-s/<secret>` private.
+
 ## Resume a conversation (optional)
 
 ```powershell

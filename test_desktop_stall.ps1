@@ -45,7 +45,8 @@ $last=$stub;$strictReadback=$false
 $idleSeconds=211
 . $gate
 if($reads -ne 2 -or !$strictReadback){throw 'missed late readback'}
-if($src -match 'stopStalledTool' -or $src.Substring($src.IndexOf('    traceDelivery invoked'),$src.IndexOf("    throw 'timeout'")-$src.IndexOf('    traceDelivery invoked')) -match 'press\s|\.Invoke\(|\.SetValue\('){throw 'active interaction after submission'}
+$afterSubmit=$src.Substring($src.IndexOf('    traceDelivery invoked'),$src.IndexOf("    throw 'timeout'")-$src.IndexOf('    traceDelivery invoked')) -replace 'press \$mcpAllow\b',''
+if($src -match 'stopStalledTool' -or $afterSubmit -match 'press\s|\.Invoke\(|\.SetValue\('){throw 'active interaction after submission'}
 'OK stalled tool readback without stop'
 $start=$src.IndexOf('        if(![string]::Equals($last,$reply,[StringComparison]::Ordinal)){')
 $end=$src.IndexOf("    throw 'timeout'",$start)

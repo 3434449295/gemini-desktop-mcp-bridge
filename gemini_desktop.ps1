@@ -48,15 +48,10 @@ function refresh {
     $script:edit=byClass '^ql-editor\b' | Select-Object -First 1
     $script:picker=byClass '\binput-area-switch\b' | Select-Object -First 1
     $script:flat=$win.GetCurrentPattern([Windows.Automation.WindowPattern]::Pattern).Current.WindowVisualState -eq 'Minimized'
-    if(!$flat){
-        $script:queries=@(byClass '^query-content\b')
-        $script:answers=@(byClass '^response-container ')
-        $script:queryCount=$queries.Count
-        $script:answerCount=$answers.Count
-        return
-    }
-    # Chromium leaves previous chats in a paused exit animation and virtualizes
-    # older turns. Only RawView preserves the enclosing turn and its lifecycle.
+    # Chromium applies content-visibility:auto (turn-content-visibility) to off-screen
+    # turns even when not minimized, hiding older query-content / response-container
+    # nodes while keeping conversation-container in chat-history. RawView preserves
+    # every enclosing turn and excludes paused exit animations.
     $walker=[Windows.Automation.TreeWalker]::RawViewWalker
     $historyNode=byClass '^chat-history ' | Select-Object -First 1
     if(!$historyNode){
@@ -65,8 +60,15 @@ function refresh {
             while($historyNode -and $historyNode.Current.ClassName -notmatch '^chat-history '){
                 $historyNode=$walker.GetParent($historyNode)
             }
-            if(!$historyNode){throw 'missing history'}
+            if(!$historyNode -and $flat){throw 'missing history'}
         }
+    }
+    if(!$flat -and !$historyNode){
+        $script:queries=@(byClass '^query-content\b')
+        $script:answers=@(byClass '^response-container ')
+        $script:queryCount=$queries.Count
+        $script:answerCount=$answers.Count
+        return
     }
     $turns=@(if($historyNode){
         for($t=$walker.GetFirstChild($historyNode);$t;$t=$walker.GetNextSibling($t)){
@@ -75,6 +77,17 @@ function refresh {
         }
     })
     $script:turnItems=@(if($turns.Count){elements $turns[-1]})
+    if(!$flat){
+        $qLabels=@($turnItems | Where-Object {$_.Current.ClassName -match '\bscreen-reader-user-query-label\b'})
+        $rPanels=@($turnItems | Where-Object {$_.Current.ClassName -match '^response-container '})
+        if($qLabels.Count -gt 1 -or $rPanels.Count -gt 1){throw 'ambiguous turn'}
+        $script:queries=@(if($turns.Count){$turns[-1]})
+        $script:answers=$rPanels
+        $script:queryCount=$turns.Count
+        $script:answerCount=$turns.Count
+        if($turns.Count -and (!$qLabels.Count -or !$rPanels.Count)){$script:answerCount--}
+        return
+    }
     $script:queries=@($turnItems | Where-Object {$_.Current.ClassName -match '\bscreen-reader-user-query-label\b'})
     $script:answers=@($turnItems | Where-Object {$_.Current.ClassName -match '\bmodel-response-label-announcer\b'})
     if($queries.Count -gt 1 -or $answers.Count -gt 1){throw 'ambiguous turn'}
@@ -99,7 +112,15 @@ function sameQuestion($label,$prompt) {
     $expected=$prompt -replace '\s',''
     if(!$expected){return $false}
     $body=$text.Substring($header.Length) -replace '\s',''
-    return [string]::Equals($body,$expected,[StringComparison]::Ordinal)
+    if($body){
+        return [string]::Equals($body,$expected,[StringComparison]::Ordinal)
+    }
+    # Short single-line prompts (<100 chars) appear only inside the prefixed
+    # screen-reader label ("你說了 <prompt>" / "You said <prompt>") with no tail.
+    if($header -cmatch '^(?:你說了|你说了|You said:?)\s+([\s\S]+)$'){
+        return [string]::Equals(($Matches[1] -replace '\s',''),$expected,[StringComparison]::Ordinal)
+    }
+    return $false
 }
 function safeReadback($url,$count) {
     if(!$flat -or !$edit -or !$picker -or $edit.Current.ClassName -notmatch '\bql-blank\b'){return $false}
@@ -358,7 +379,7 @@ function paintCompletedTurn {
     [GeminiEmptyPaint]::Refresh($p.MainWindowHandle,$p.Id,[Func[bool]]{
         if((urlNow) -cne $lockedUrl){return $true}
         $visible=@(elements $doc | Where-Object {$_.Current.ClassName -match '^response-container '})
-        if($visible.Count -ne $before+1 -or (urlNow) -cne $lockedUrl){return $true}
+        if(!$visible.Count -or (urlNow) -cne $lockedUrl){return $true}
         $children=@(elements $visible[-1])
         if($children | Where-Object {$_.Current.ClassName -match '^markdown .*\banimate\b'}){return $false}
         return [bool]($children | Where-Object {$_.Current.Name -match '^(答得好|Good response|好的回答|有待加強|有待加强|Bad response|不好的回答)$'})
@@ -785,6 +806,24 @@ function recoverFreshPicker($expected) {
     if(!$picker -or !(idleEditor)){throw 'not ready'}
     traceDelivery picker-ready
 }
+function recoverPinnedPicker($expected) {
+    initWindowPaint
+    refresh
+    if($script:pickerPainted -or !$r.pinned -or !$r.url -or !$expected -or !$flat){throw 'busy'}
+    $address=urlNow
+    if(!$expected.StartsWith($address+'|',[StringComparison]::Ordinal)){throw 'busy'}
+    if(!$picker){
+        $script:pickerPainted=$true
+        traceDelivery picker-repaint
+        repaintPicker $address
+        Start-Sleep -Milliseconds 250
+        refresh
+    }
+    if(!$flat -or (urlNow) -cne $address -or !$picker -or !$picker.Current.IsEnabled -or !(idleEditor)){throw 'not ready'}
+    $after="$address|$queryCount|$($edit.GetRuntimeId() -join ':')|$((val $edit).Current.Value)"
+    if($after -cne $expected){throw 'busy'}
+    traceDelivery picker-ready
+}
 function waitForIdleEditor {
     if(idleEditor){return $true}
     # A late reply may still have Stop. Observe the same editor briefly, never click.
@@ -857,8 +896,8 @@ try {
     function mainApp { Get-Process -Name Gemini -ErrorAction SilentlyContinue | Where-Object {$_.MainWindowHandle -ne [IntPtr]::Zero -and $_.Path -like "$appRoot\app-*\Gemini.exe"} | Select-Object -First 1 }
     $p=mainApp
     if(!$p -and !$r.action -and (Test-Path -LiteralPath $exe)){
-        Start-Process -FilePath $exe -WindowStyle Hidden
-        for($i=0;$i -lt 18 -and !$p;$i++){Start-Sleep -Milliseconds 400;$p=mainApp}
+        Start-Process -FilePath $exe -WindowStyle Minimized
+        for($i=0;$i -lt 50 -and !$p;$i++){Start-Sleep -Milliseconds 400;$p=mainApp}
     }
     if(!$p){throw 'no app'}
     $win=[Windows.Automation.AutomationElement]::FromHandle($p.MainWindowHandle)
@@ -866,10 +905,13 @@ try {
     $pickerless=$false
     $stableFrames=0
     $readyUntil=[DateTime]::UtcNow.AddSeconds($(if($r.action){3}else{120}))
-    $script:pickerPainted=$revealedReady=$false
+    $script:pickerPainted=$revealedReady=$subpageNavigated=$false
+    $subpageFrames=0
     do{
-        $doc=elements $win | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Document' -and (val $_).Current.Value -match '^https://gemini\.google\.com/(?:u/\d+/)?app(?:/[a-z0-9_-]*)?(?:\?.*)?$'} | Select-Object -First 1
+        $winNodes=@(elements $win)
+        $doc=$winNodes | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Document' -and (val $_).Current.Value -match '^https://gemini\.google\.com/(?:u/\d+/)?app(?:/[a-z0-9_-]*)?(?:\?.*)?$'} | Select-Object -First 1
         if($doc){
+            $subpageFrames=0
             if($r.action -eq 'usage'){
                 . "$PSScriptRoot\desktop_usage.ps1"
                 exit 0
@@ -887,7 +929,14 @@ try {
                 $stableFrames++
                 if($stableFrames -ge 4){
                     # The relay owns full-context fallback for stale deltas before submission.
-                    if($r.url){$phase='thread';throw 'stale'}
+                    if($r.url){
+                        if($r.pinned -and $flat){
+                            $phase='loading'
+                            recoverPinnedPicker $candidate
+                            break
+                        }
+                        $phase='thread';throw 'stale'
+                    }
                     if($candidate -cmatch '^https://gemini\.google\.com/(?:u/\d+/)?app/?(?:\?|\|)'){
                         $phase='loading'
                         recoverFreshPicker $candidate
@@ -898,10 +947,42 @@ try {
                 }
             }else{$stableFrames=0}
             $previousCandidate=$candidate
-        }else{$previousCandidate=$null;$stableFrames=0}
+        }else{
+            $previousCandidate=$null;$stableFrames=0
+            if(!$r.action){
+                $subDoc=$winNodes | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Document' -and (val $_).Current.Value -match '^https://gemini\.google\.com/(?:u/\d+/)?(?!app(?:/|\?|$))'} | Select-Object -First 1
+                if($subDoc){
+                    $subpageFrames++
+                    if(!$subpageNavigated){
+                        $subNodes=@(elements $subDoc)
+                        $hasDialog=$subNodes | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Window' -or $_.Current.ClassName -match '\b(mat-mdc-dialog|cdk-overlay-pane|dialog|modal)\b'} | Select-Object -First 1
+                        if(!$hasDialog){
+                            $subLinks=@(if($r.pinned -and $r.url){
+                                $subNodes | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Hyperlink' -and $_.Current.ClassName -match '^mat-mdc-list-item ' -and (val $_).Current.Value -ceq $r.url}
+                            }elseif(!$r.url){
+                                $subNodes | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Hyperlink' -and $_.Current.Name -match '^(新對話|新对话|新聊天|New chat)$'}
+                            })
+                            if($subLinks.Count -eq 1 -and $subLinks[0].Current.IsEnabled){
+                                press $subLinks[0]
+                                $subpageNavigated=$true
+                                $subpageFrames=0
+                                traceDelivery return_from_subpage
+                                Start-Sleep -Milliseconds 650
+                                continue
+                            }
+                        }
+                    }
+                    if($subpageFrames -ge 6){$phase='loading';throw 'not on chat page'}
+                }else{$subpageFrames=0}
+            }
+        }
         if(!$revealedReady -and !$flat -and [DateTime]::UtcNow -ge $readyUntil.AddSeconds(-117)){
             $revealedReady=$true
-            revealWindow {if($doc){refresh};[bool]($doc -and $edit -and $picker)}
+            revealWindow {
+                if(!$doc){$script:doc=geminiDocument}
+                if($doc){refresh}
+                [bool]($doc -and $edit -and $picker)
+            }
         }
         Start-Sleep -Milliseconds 650
     }while([DateTime]::UtcNow -lt $readyUntil)
@@ -984,20 +1065,35 @@ try {
             traceDelivery restore_thread
             $limit=[DateTime]::UtcNow.AddSeconds(15)
             $stable=0
+            $lastCount=-1
             do {
                 Start-Sleep -Milliseconds 350
                 $doc=geminiDocument
-                if(!$doc){$stable=0;continue}
+                if(!$doc){$stable=0;$lastCount=-1;continue}
                 refresh
-                if((urlNow) -ceq $r.url -and (idleEditor) -and $queryCount -eq $r.count -and $answerCount -eq $r.count){
-                    if((++$stable) -ge 2){break}
-                }else{$stable=0}
+                if((urlNow) -ceq $r.url -and (idleEditor) -and $queryCount -ge 1 -and $queryCount -eq $answerCount){
+                    if($lastCount -eq $queryCount){$stable++}else{$lastCount=$queryCount;$stable=1}
+                    if(($queryCount -eq $r.count -and $stable -ge 2) -or $stable -ge 6){break}
+                }else{$stable=0;$lastCount=-1}
             }while([DateTime]::UtcNow -lt $limit)
-            if($stable -lt 2){throw 'stale'}
+            if($lastCount -lt 1 -or ($lastCount -eq $r.count -and $stable -lt 2) -or ($lastCount -ne $r.count -and $stable -lt 6)){throw 'stale'}
             $tp=$doc.GetCurrentPattern([Windows.Automation.TextPattern]::Pattern)
         }
-        if((urlNow) -cne $r.url -or $queryCount -ne $r.count -or $answerCount -ne $r.count){throw 'stale'}
-        if($r.pinned){traceDelivery pinned_thread}
+        if($r.pinned){
+            if((urlNow) -cne $r.url -or !(idleEditor) -or $queryCount -lt 1 -or $queryCount -ne $answerCount){throw 'stale'}
+            if($queryCount -ne $r.count){
+                $settled=$queryCount
+                for($w=0;$w -lt 2;$w++){
+                    Start-Sleep -Milliseconds 350
+                    refresh
+                    if((urlNow) -cne $r.url -or !(idleEditor) -or $queryCount -ne $settled -or $answerCount -ne $settled){throw 'stale'}
+                }
+                traceDelivery pin_count_resync
+            }
+            traceDelivery pinned_thread
+        }else{
+            if((urlNow) -cne $r.url -or $queryCount -ne $r.count -or $answerCount -ne $r.count){throw 'stale'}
+        }
     }else{
         $phase='new'
         reportStage new
@@ -1153,6 +1249,7 @@ try {
     $pollState=$previewState='none'
     $lostSince=$endedSince=$finishedAt=$null
     $reveals=0
+    $mcpAllows=0
     $nextReveal=[DateTime]::MinValue
     # In relay mode watch_stream owns the idle deadline. Keep a standalone
     # worker bounded if it has no supervisor.
@@ -1318,6 +1415,31 @@ try {
         $capture=@{roots=@()}
         $reply=answerText $items $capture
         reportPreview $items $reply
+        $mcpBanner=$items | Where-Object {$_.Current.ClassName -match '\bgem-banner-container\b'} | Select-Object -First 1
+        if($mcpBanner){
+            $mcpAllow=$items | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.IsEnabled -and $_.Current.Name -match '^(允許|允许|Allow)$'} | Select-Object -First 1
+            $mcpDeny=$items | Where-Object {$_.Current.ControlType.ProgrammaticName -eq 'ControlType.Button' -and $_.Current.IsEnabled -and $_.Current.Name -match '^(拒絕|拒绝|Decline|Deny)$'} | Select-Object -First 1
+            if($mcpAllow -and $mcpDeny){
+                $mcpHdr=$items | Where-Object {$_.Current.ClassName -match '\bheader-text\b'} | Select-Object -First 1
+                $mcpName=if($mcpHdr){$mcpHdr.Current.Name.Trim()}else{''}
+                if($r.autoAllowConnector -and $mcpName -ceq $r.autoAllowConnector -and $mcpAllows -lt 8 -and $acknowledged -and (urlNow) -ceq $lockedUrl){
+                    $mcpAllows++
+                    $allowText=$mcpAllow.Current.Name
+                    $r.prompt=$allowText
+                    $prefix=$allowText
+                    $before=$queryCount
+                    $previousReplyIds=@(byClass '^markdown ' | ForEach-Object {$_.GetRuntimeId() -join ':'})
+                    $last='';$lastProgressText='';$readyReply=$null;$publish=@{};$lastChange=[DateTime]::UtcNow
+                    $boundReported=$false;$acknowledged=$false;$strictReadback=$false;$reloaded=$false;$emptySince=$null
+                    $turnLog=beginTurnLog (Join-Path $appRoot 'logs\gemini.log')
+                    press $mcpAllow
+                    traceDelivery mcp_allow
+                    reportStage receiving
+                    continue
+                }
+                continue
+            }
+        }
         if(!$searchSeen -and ($items | Where-Object {
             $_.Current.ControlType.ProgrammaticName -eq 'ControlType.StatusBar' -and
             $_.Current.Name -match '^(正在搜尋網路|正在搜索网络|正在搜索网页|正在搜尋網頁|Searching the web)[.…]*$'

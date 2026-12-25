@@ -149,7 +149,7 @@ _ACTIVITY = {
 }
 
 
-async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_marker="", pin=None):
+async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_marker="", pin=None, auto_allow_connector=""):
     """Queue concurrent callers, and only retry stale threads before submission."""
     global _current
     if len(prompt) > MAX_EDITOR_CHARS:
@@ -166,7 +166,8 @@ async def send_chat_stream(prompt, paths, *, model, effort, gemini_url="", tool_
             yield {"type": "error", "error": "Desktop thread changed"}
             return
         req = dict(progress=True, snapshotProgress=True, watchPreview=True, toolMarker=tool_marker, prompt=prompt, model=label, effort=effort[-1].lower() if effort else "",
-                   pinned=bool(pin), url=url, count=pin.count if pin else (_current[1] if url else 0), paths=[str(p) for p in paths or ()])
+                   pinned=bool(pin), url=url, count=pin.count if pin else (_current[1] if url else 0), paths=[str(p) for p in paths or ()],
+                   autoAllowConnector=auto_allow_connector or "")
         if pin and not url:
             try:
                 pin.reserve()

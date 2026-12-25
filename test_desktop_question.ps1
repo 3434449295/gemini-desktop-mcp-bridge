@@ -39,4 +39,12 @@ $parent.Current.ClassName='query-text'
 check 'header mismatch' $original $false $original 'you said:'
 check 'empty prompt' '' $false ''
 check 'whitespace-only prompt' ' ' $false " `t`n"
+# Short single-line prompts have no body tail (full == prefixed header).
+$label.Current.Name="你說了 允許"
+check 'short zh allow' '' $true '允許' "你說了 允許"
+$label.Current.Name="你說了 @l 列出桌面目录"
+check 'short zh verbatim' '' $true '@l 列出桌面目录' "你說了 @l 列出桌面目录"
+check 'short zh mismatch' '' $false '@l 列出别的' "你說了 @l 列出桌面目录"
+$label.Current.Name="You said hello"
+check 'short en verbatim' '' $true 'hello' "You said hello"
 Write-Output 'OK sameQuestion'

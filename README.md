@@ -35,7 +35,28 @@ py -3.12 -m venv .venv
 
 `%LOCALAPPDATA%\GeminiDesktopMcpBridge\sessions` 下保存名称摘要、地址、轮次和待确认状态，不保存对话正文。首次发送中断且地址未知时，该名称会被锁定。先检查 Gemini 历史，不要重复提交。长回复期间只有确认界面仍在处理时才定期报告进度；回复消失不会自动重发。
 
-## 换成自己的 MCP 服务
+## 原话转述 + Gemini 原生自定义 MCP 连接器（推荐）
+
+如果你的账号已开放 Gemini「自訂 → 連接器 → 建立自訂應用程式（連線至 MCP 伺服器）」，可以彻底去掉提示词工具注入，改为两条线解耦：
+
+1. **发消息只原话转述**：给 `bridge.py` 加上 `--verbatim`，不再往输入框塞入工具协议或 JSON 包装，只发送你的原文；若希望自动放行指定只读/受信任连接器的「拒絕 / 允許」卡片并续读真实回答，可显式加上 `--auto-allow-connector <连接器名>`（默认关闭）。
+2. **工具走 Gemini 原生 Streamable HTTP MCP 服务端**：仓库附带 [mcp_http_server.py](mcp_http_server.py) 与 [mcp_local_tools.py](mcp_local_tools.py)（基于 `starlette`/`uvicorn`，无需额外依赖），支持 MCP `2025-11-25` Streamable HTTP、256 位随机密钥路径 `/mcp-s/<secret>`（默认对 `/.well-known/oauth-*` 返回 `404`，兼容公网纯 IP/自建 HTTPS 反代）以及可选 `--oauth`（OAuth 2.1 + PKCE S256 + DCR）。
+
+```powershell
+# 1) 启动本机只读 MCP 服务（默认仅开放 list_dir / glob_files / grep_text / read_file；写和命令须显式开启）
+.\.venv\Scripts\python.exe mcp_http_server.py --root D:\workspace
+# 如需写文件或执行 PowerShell，按需追加 --enable-write / --enable-pwsh
+
+# 2) 用你自己的公网受信任 HTTPS 反代（如 Caddy/Let's Encrypt）将 https://<host>/mcp-s/<secret> 转到 127.0.0.1:18089，
+#    再在 Gemini「連接器 → 建立自訂應用程式」填入该 HTTPS 地址并命名（例如 l）
+
+# 3) 通过原话模式发消息（零工具注入）
+.\.venv\Scripts\python.exe bridge.py "@l 列出工作区目录" --verbatim --new-session work --auto-allow-connector l
+```
+
+> **安全边界**：`mcp_http_server.py` 默认仅暴露只读工具且硬屏蔽 `.ssh`、`.env`、`.*key*`、`.pem`、`mcp-oauth.json` 等敏感文件；`--enable-write` 与 `--enable-pwsh` 会让通过认证的云端请求操作指定 `--root` 目录，请务必仅在受信任 HTTPS 隧道后开启，不要泄露 `/mcp-s/<secret>` 地址。
+
+## 换成自己的 MCP 服务（本地 stdio 注入模式）
 
 ```powershell
 .\.venv\Scripts\python.exe bridge.py "调用 multiply 计算 6 乘以 7" --allow multiply --server .\.venv\Scripts\python.exe demo_server.py
